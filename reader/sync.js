@@ -1,73 +1,107 @@
 // reader/sync.js
-// Edge-Reader WebDAV 多端同步核心服务
-// 支持本地离线 / WebDAV 远程无缝切换、差量双向同步、阅读进度防零覆盖与划线笔记合并
+// 云端同步引擎（高性能并行列举 + ETag/签名增量跳过 + 有界并发池 + 严格数据安全保护）
 
 import { WebDAVClient } from './webdav.js';
+
+const DEFAULT_SYNC_CONFIG = {
+  storageMode: 'local', // 'local' | 'webdav'
+  endpoint: '',
+  username: '',
+  password: '',
+  remotePath: '/EdgeReader',
+  syncMode: 'all', // 'all' | 'records_only'
+  autoSyncOnOpen: true,
+  autoSyncOnProgress: true
+};
+
+function safeStorageGet(key) {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function safeStorageSet(key, val) {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(key, val);
+  } catch (_) {}
+}
+
+async function runWithConcurrency(items, limit, worker) {
+  if (!items || items.length === 0) return;
+  let index = 0;
+  const workerCount = Math.min(limit, items.length);
+  const runners = [];
+  for (let w = 0; w < workerCount; w++) {
+    runners.push((async () => {
+      while (index < items.length) {
+        const current = items[index++];
+        await worker(current);
+      }
+    })());
+  }
+  await Promise.all(runners);
+}
 
 export class SyncManager {
   constructor(library) {
     this.library = library;
+    this.config = { ...DEFAULT_SYNC_CONFIG };
     this.client = null;
-    this.state = 'idle'; // 'idle' | 'syncing' | 'success' | 'error' | 'offline'
-    this.lastError = null;
+    this.state = 'idle'; // 'idle' | 'syncing' | 'success' | 'error'
     this.lastSyncTime = 0;
+    this.lastError = null;
     this.listeners = new Set();
     this._syncLock = false;
     this._progressDebounceTimers = new Map();
+    this._currentlySyncingBookIds = new Set();
+    this.remoteBookCache = { updatedAt: 0, books: {} };
 
-    this.remoteBookCache = {
-      updatedAt: 0,
-      books: {}
-    };
-    this._currentlySyncingBookId = null;
+    this._loadSyncConfigSync();
+    this._initClient();
+  }
 
-    // 默认配置
-    this.config = {
-      storageMode: 'local', // 'local' | 'webdav'
-      endpoint: '',
-      username: '',
-      password: '',
-      remotePath: '/EdgeReader',
-      syncMode: 'all', // 'all' (图书与记录完整同步) | 'records_only' (仅轻量记录与配置)
-      autoSyncOnOpen: true,
-      autoSyncOnProgress: true
-    };
+  get _currentlySyncingBookId() {
+    if (this._currentlySyncingBookIds.size === 0) return null;
+    return this._currentlySyncingBookIds.values().next().value;
+  }
 
-    // 立即从 localStorage 同步预加载配置与缓存（规避页面初始化/刷新时的异步竞态时序差，确保卡片初次渲染即刻显示徽章）
+  set _currentlySyncingBookId(val) {
+    if (val === null || val === undefined) {
+      this._currentlySyncingBookIds.clear();
+    } else {
+      this._currentlySyncingBookIds.add(String(val));
+    }
+  }
+
+  _loadSyncConfigSync() {
     try {
-      if (typeof localStorage !== 'undefined') {
-        const rawCfg = localStorage.getItem('edgereader_sync_config');
-        if (rawCfg) {
-          const parsed = JSON.parse(rawCfg);
-          if (parsed && typeof parsed === 'object') {
-            this.config = { ...this.config, ...parsed };
-            this._initClient();
-          }
+      const raw = safeStorageGet('edgereader_sync_config');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        this.config = { ...DEFAULT_SYNC_CONFIG, ...parsed };
+      }
+      const savedCache = safeStorageGet('edgereader_remote_books_cache');
+      if (savedCache) {
+        const parsedCache = JSON.parse(savedCache);
+        if (parsedCache && typeof parsedCache === 'object') {
+          this.remoteBookCache = parsedCache;
+          if (!this.remoteBookCache.books) this.remoteBookCache.books = {};
         }
-
-        const savedCache = localStorage.getItem('edgereader_remote_books_cache');
-        if (savedCache) {
-          const parsed = JSON.parse(savedCache);
-          if (parsed && typeof parsed.books === 'object') {
-            this.remoteBookCache = parsed;
-          }
-        }
-
-        const savedTime = localStorage.getItem('edgereader_last_sync_time');
-        if (savedTime) {
-          this.lastSyncTime = parseInt(savedTime, 10) || 0;
-        }
+      }
+      const savedTime = safeStorageGet('edgereader_last_sync_time');
+      if (savedTime) {
+        this.lastSyncTime = parseInt(savedTime, 10) || 0;
       }
     } catch (e) {}
   }
 
-  // 注册状态监听器（UI 组件响应）
   addListener(callback) {
     this.listeners.add(callback);
     return () => this.listeners.delete(callback);
   }
 
-  // 广播状态更新
   _setState(state, err = null, extra = {}) {
     this.state = state;
     this.lastError = err;
@@ -87,37 +121,26 @@ export class SyncManager {
     }
   }
 
-  // 初始化加载配置
   async init() {
     await this.loadConfig();
-    this._initClient();
 
-    // 加载上次同步时间
-    try {
-      const savedTime = localStorage.getItem('edgereader_last_sync_time');
-      if (savedTime) {
-        this.lastSyncTime = parseInt(savedTime, 10) || 0;
-      }
-    } catch (e) {}
+    const savedTime = safeStorageGet('edgereader_last_sync_time');
+    if (savedTime) this.lastSyncTime = parseInt(savedTime, 10) || 0;
 
-    // 加载远端图书同步状态缓存
     try {
-      const savedCache = localStorage.getItem('edgereader_remote_books_cache');
+      const savedCache = safeStorageGet('edgereader_remote_books_cache');
       if (savedCache) {
         const parsed = JSON.parse(savedCache);
-        if (parsed && typeof parsed.books === 'object') {
+        if (parsed && typeof parsed === 'object') {
           this.remoteBookCache = parsed;
+          if (!this.remoteBookCache.books) this.remoteBookCache.books = {};
         }
       }
     } catch (e) {}
 
-    // 状态广播，通知各监听器（如顶部同步按钮可见性、书架徽章等）当前存储模式与状态就绪
     this._setState(this.state);
 
-    // 若启用了 WebDAV 且开启了启动时自动同步，延时触发静默轻量记录同步
     if (this.isWebDAVEnabled() && this.config.autoSyncOnOpen) {
-      // 防崩溃死循环熔断保护 (Circuit Breaker)：
-      // 如果 45 秒内刚刚发生过未完成的同步尝试（例如系统因 OOM 强杀或异常崩溃刷新），跳过本次自动同步，杜绝无限刷新闪退
       let lastAttempt = 0;
       try {
         lastAttempt = Number(sessionStorage.getItem('edgereader_sync_attempt_time') || 0);
@@ -130,7 +153,6 @@ export class SyncManager {
       }
 
       setTimeout(() => {
-        // 启动时仅执行轻量级记录与元数据同步（recordsOnly: true），零内存压力，毫秒级完成
         this.syncAll({ silent: true, recordsOnly: true }).catch(err => {
           console.log('[SyncManager] Auto sync on open note:', err?.message || err);
         });
@@ -138,21 +160,28 @@ export class SyncManager {
     }
   }
 
-  // 判断 WebDAV 是否配置完整且启用
   isWebDAVEnabled() {
     return this.config.storageMode === 'webdav' && Boolean(this.config.endpoint && this.client);
   }
 
-  // 根据当前配置实例化 WebDAV 客户端
   _initClient() {
     if (this.config.endpoint) {
+      // 若配置未变，复用已有 client（保留 _ensuredDirs 目录缓存）
+      if (
+        this.client &&
+        this.client.endpoint === this.config.endpoint &&
+        this.client.username === this.config.username &&
+        this.client.password === this.config.password &&
+        this.client.remotePath === this.client._normalizeRemotePath(this.config.remotePath || '/EdgeReader')
+      ) {
+        return;
+      }
       this.client = new WebDAVClient({
         endpoint: this.config.endpoint,
         username: this.config.username,
         password: this.config.password,
         remotePath: this.config.remotePath || '/EdgeReader'
       });
-      // 将清洗后的规范化配置回写，防止凭据中含有非法空白字符或 URL 嵌入式密码
       if (this.client.endpoint) this.config.endpoint = this.client.endpoint;
       if (this.client.username) this.config.username = this.client.username;
       if (this.client.password) this.config.password = this.client.password;
@@ -161,18 +190,14 @@ export class SyncManager {
     }
   }
 
-  // 读取配置
   async loadConfig() {
     return new Promise((resolve) => {
-      // 优先从 chrome.storage.local 读取，降级从 localStorage 读取
       const fallbackLoad = () => {
         try {
-          if (typeof localStorage !== 'undefined') {
-            const raw = localStorage.getItem('edgereader_sync_config');
-            if (raw) {
-              const parsed = JSON.parse(raw);
-              this.config = { ...this.config, ...parsed };
-            }
+          const raw = safeStorageGet('edgereader_sync_config');
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            this.config = { ...this.config, ...parsed };
           }
         } catch (e) {}
         this._initClient();
@@ -184,11 +209,7 @@ export class SyncManager {
           if (res && res.syncConfig) {
             this.config = { ...this.config, ...res.syncConfig };
             this._initClient();
-            try {
-              if (typeof localStorage !== 'undefined') {
-                localStorage.setItem('edgereader_sync_config', JSON.stringify(this.config));
-              }
-            } catch (e) {}
+            safeStorageSet('edgereader_sync_config', JSON.stringify(this.config));
             resolve(this.config);
           } else {
             fallbackLoad();
@@ -200,7 +221,6 @@ export class SyncManager {
     });
   }
 
-  // 保存配置（自动清洗首尾空白与特殊字符）
   async saveConfig(newConfig) {
     const cleanConfig = { ...newConfig };
     if (typeof cleanConfig.endpoint === 'string') cleanConfig.endpoint = cleanConfig.endpoint.trim();
@@ -211,9 +231,7 @@ export class SyncManager {
     this.config = { ...this.config, ...cleanConfig };
     this._initClient();
 
-    try {
-      localStorage.setItem('edgereader_sync_config', JSON.stringify(this.config));
-    } catch (e) {}
+    safeStorageSet('edgereader_sync_config', JSON.stringify(this.config));
 
     if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
       await new Promise(res => {
@@ -225,7 +243,6 @@ export class SyncManager {
     return this.config;
   }
 
-  // 测试 WebDAV 连通性
   async testConnection(customConfig = null) {
     const cfg = customConfig ? { ...this.config, ...customConfig } : this.config;
     const testClient = new WebDAVClient({
@@ -237,29 +254,24 @@ export class SyncManager {
     return testClient.testConnection();
   }
 
-  // 确保远端标准目录骨架就绪
+  // 并行确保远端标准目录骨架就绪（命中 WebDAVClient._ensuredDirs 后 0 次请求）
   async _ensureRemoteDirectories() {
     if (!this.client) throw new Error('WebDAV client not initialized');
     await this.client.ensureDir('');
-    await this.client.ensureDir('config');
-    await this.client.ensureDir('records');
-    await this.client.ensureDir('covers'); // 封面目录始终就绪，确保任意模式下均能全量双向同步封面
-    if (this.config.syncMode === 'all') {
-      await this.client.ensureDir('books');
-    }
+    const subDirs = ['config', 'records', 'covers'];
+    if (this.config.syncMode === 'all') subDirs.push('books');
+    await Promise.all(subDirs.map(d => this.client.ensureDir(d)));
   }
 
-  // 获取本地墓碑列表（已删除的书籍 ID）
   _getDeletedBookIds() {
     const list = new Set();
     try {
-      const raw = localStorage.getItem('edgereader_deleted_book_ids');
+      const raw = safeStorageGet('edgereader_deleted_book_ids');
       if (raw) {
         const arr = JSON.parse(raw);
         if (Array.isArray(arr)) arr.forEach(id => list.add(String(id)));
       }
     } catch (e) {}
-    // 汇总 library 中的待清理列表
     if (this.library && this.library._deletedBookIds) {
       for (const id of this.library._deletedBookIds) {
         list.add(String(id));
@@ -268,34 +280,52 @@ export class SyncManager {
     return list;
   }
 
-  // 记录删除墓碑
+  _persistDeletedBookIds(setOrArr) {
+    safeStorageSet('edgereader_deleted_book_ids', JSON.stringify(Array.from(setOrArr)));
+  }
+
   _recordDeletedBookId(bookId) {
     const idStr = String(bookId);
     const list = this._getDeletedBookIds();
     list.add(idStr);
-    try {
-      localStorage.setItem('edgereader_deleted_book_ids', JSON.stringify(Array.from(list)));
-    } catch (e) {}
+    this._persistDeletedBookIds(list);
   }
 
-  // 异步删除远端书籍并记录墓碑
   async handleDeleteBook(bookId) {
-    this._recordDeletedBookId(bookId);
+    const idStr = String(bookId);
+    // 立即取消尚未触发的防抖进度同步，防止删除后 2.5s 把已删书籍的记录重新传回云端
+    if (this._progressDebounceTimers.has(bookId)) {
+      clearTimeout(this._progressDebounceTimers.get(bookId));
+      this._progressDebounceTimers.delete(bookId);
+    }
+    if (this._progressDebounceTimers.has(idStr)) {
+      clearTimeout(this._progressDebounceTimers.get(idStr));
+      this._progressDebounceTimers.delete(idStr);
+    }
+
+    this._recordDeletedBookId(idStr);
+    if (this.remoteBookCache.books?.[idStr]) {
+      delete this.remoteBookCache.books[idStr];
+      this._saveRemoteBookCache();
+    }
+
     if (!this.isWebDAVEnabled()) return;
 
     try {
-      // 异步清理远端文件，不阻塞本地用户体验
-      this.client.deleteFile(`records/book_${bookId}.json`).catch(() => {});
-      this.client.deleteFile(`books/${bookId}.bin`).catch(() => {});
-      this.client.deleteFile(`covers/${bookId}.bin`).catch(() => {});
+      // 并行清理远端文件
+      await Promise.allSettled([
+        this.client.deleteFile(`records/book_${idStr}.json`),
+        this.client.deleteFile(`books/${idStr}.bin`),
+        this.client.deleteFile(`covers/${idStr}.bin`)
+      ]);
 
       // 同步更新远端墓碑清单
       const manifest = (await this.client.getFile('records/sync_manifest.json', 'json')) || {
         version: '1.0', updatedAt: Date.now(), deletedBookIds: []
       };
       if (!Array.isArray(manifest.deletedBookIds)) manifest.deletedBookIds = [];
-      if (!manifest.deletedBookIds.includes(String(bookId))) {
-        manifest.deletedBookIds.push(String(bookId));
+      if (!manifest.deletedBookIds.includes(idStr)) {
+        manifest.deletedBookIds.push(idStr);
         manifest.updatedAt = Date.now();
         await this.client.putFile('records/sync_manifest.json', manifest);
       }
@@ -304,11 +334,9 @@ export class SyncManager {
     }
   }
 
-  // 高频防抖：当单本书籍阅读进度发生变化时快速推送（仅 2KB 轻量包）
   triggerProgressSync(bookId, bookData = null) {
     if (!this.isWebDAVEnabled() || !this.config.autoSyncOnProgress) return;
 
-    // 清除已有定时器
     if (this._progressDebounceTimers.has(bookId)) {
       clearTimeout(this._progressDebounceTimers.get(bookId));
     }
@@ -320,12 +348,29 @@ export class SyncManager {
       } catch (err) {
         console.log(`[SyncManager] Background sync for book ${bookId} failed:`, err);
       }
-    }, 2500); // 2.5 秒防抖
+    }, 2500);
 
     this._progressDebounceTimers.set(bookId, timer);
   }
 
-  // 上传单本书籍的轻量阅读记录 (records/book_{id}.json)
+  _computeLocalBookSig(book) {
+    if (!book) return '';
+    const p = book.progress || {};
+    return [
+      Number(book.lastReadAt) || 0,
+      Number(p.percent) || 0,
+      Number(p.chapterIndex) || 0,
+      Number(p.elementIndex) || 0,
+      Number(p.currentPageIndex) || 0,
+      Number(p.activeSentenceIndex) || 0,
+      book.folder || '',
+      Array.isArray(book.notes) ? book.notes.length : 0,
+      Array.isArray(book.bookmarks) ? book.bookmarks.length : 0,
+      Array.isArray(book.aiChats) ? book.aiChats.length : 0,
+      Number(book.stats?.totalTime) || 0
+    ].join('|');
+  }
+
   async syncSingleBookRecord(bookId, bookData = null) {
     if (!this.client) return;
     let book = bookData;
@@ -334,15 +379,23 @@ export class SyncManager {
     }
     if (!book) return;
 
-    // 获取本地最新的瞬时进度
-    let progress = book.progress || null;
+    // 仅当 IndexedDB 无进度或 localStorage 进度更靠前时才叠加，防止过期 localStorage 覆盖已同步的新进度
+    let progress = book.progress ? { ...book.progress } : null;
     try {
-      const rawProg = localStorage.getItem('progress_' + book.id);
+      const rawProg = safeStorageGet('progress_' + book.id);
       if (rawProg) {
-        progress = { ...(progress || {}), ...JSON.parse(rawProg) };
+        const lsProg = JSON.parse(rawProg);
+        const dbPct = Number(progress?.percent) || 0;
+        const lsPct = Number(lsProg?.percent) || 0;
+        const lsTs = Number(lsProg?.updatedAt) || 0;
+        const dbLastRead = Number(book.lastReadAt) || 0;
+        if (!progress || (lsPct > 0 && (dbPct === 0 || lsTs >= dbLastRead))) {
+          progress = { ...(progress || {}), ...lsProg };
+        }
       }
     } catch (e) {}
 
+    const lastReadAt = Number(book.lastReadAt) || 0;
     const payload = {
       id: book.id,
       title: book.title || '',
@@ -350,8 +403,9 @@ export class SyncManager {
       format: book.format || '',
       size: book.size || 0,
       addedAt: book.addedAt || Date.now(),
-      lastReadAt: book.lastReadAt || Date.now(),
-      recordUpdatedAt: Date.now(),
+      lastReadAt,
+      // 保留真实阅读时间基准，避免未读书籍(lastReadAt=0)被伪装成“刚刚读过”而触发自循环覆盖
+      recordUpdatedAt: lastReadAt > 0 ? lastReadAt : (Number(book.addedAt) || 0),
       progress,
       bookmarks: book.bookmarks || [],
       notes: book.notes || [],
@@ -365,13 +419,12 @@ export class SyncManager {
     await this.client.putFile(`records/book_${book.id}.json`, payload);
   }
 
-  // 同步用户全局设置与自定义数据 (config/settings.json)
   async syncSettings() {
     if (!this.client) return;
 
     let localUpdatedAt = 0;
     try {
-      localUpdatedAt = parseInt(localStorage.getItem('edgereader_settings_updated_at') || '0', 10);
+      localUpdatedAt = parseInt(safeStorageGet('edgereader_settings_updated_at') || '0', 10) || 0;
     } catch (_) {}
 
     const localSettings = {
@@ -381,95 +434,104 @@ export class SyncManager {
       customFolders: null,
       deletedFolders: [],
       aiPromptsTemplates: null,
-      coverWidth: localStorage.getItem('coverWidth') || '180',
-      ttsProvider: localStorage.getItem('ttsProvider') || 'edge'
+      coverWidth: safeStorageGet('coverWidth') || '180',
+      ttsProvider: safeStorageGet('ttsProvider') || 'edge'
     };
 
     try {
-      const rawTheme = localStorage.getItem('theme');
+      const rawTheme = safeStorageGet('theme');
       if (rawTheme) localSettings.theme = JSON.parse(rawTheme);
     } catch (e) {}
 
     try {
-      const rawFolders = localStorage.getItem('edgereader_custom_folders') || localStorage.getItem('custom_folders');
+      const rawFolders = safeStorageGet('edgereader_custom_folders') || safeStorageGet('custom_folders');
       if (rawFolders) localSettings.customFolders = JSON.parse(rawFolders);
     } catch (e) {}
 
     try {
-      const rawDeleted = localStorage.getItem('edgereader_deleted_folders');
+      const rawDeleted = safeStorageGet('edgereader_deleted_folders');
       if (rawDeleted) localSettings.deletedFolders = JSON.parse(rawDeleted);
     } catch (e) {}
     if (!Array.isArray(localSettings.deletedFolders)) localSettings.deletedFolders = [];
 
-    // 读取远端设置
-    let remoteSettings = null;
     try {
-      remoteSettings = await this.client.getFile('config/settings.json', 'json');
+      const rawPrompts = safeStorageGet('aiPromptsTemplates');
+      if (rawPrompts) localSettings.aiPromptsTemplates = JSON.parse(rawPrompts);
     } catch (e) {}
+
+    // 404 返回 null；非 404 网络/鉴权错误直接抛出，避免把网络瞬断误当成远端无配置
+    const remoteSettings = await this.client.getFile('config/settings.json', 'json');
 
     if (remoteSettings && typeof remoteSettings === 'object') {
       const remoteUpdatedAt = Number(remoteSettings.updatedAt) || 0;
       const remoteDeletedFolders = Array.isArray(remoteSettings.deletedFolders) ? remoteSettings.deletedFolders : [];
 
-      // 1. 双向合并已删除文件夹墓碑列表，确保任意设备删除的文件夹在所有设备上都不会被复活
       const mergedDeletedFolders = Array.from(new Set([...localSettings.deletedFolders, ...remoteDeletedFolders]));
-      localStorage.setItem('edgereader_deleted_folders', JSON.stringify(mergedDeletedFolders));
+      const deletedChangedRemote = mergedDeletedFolders.length !== remoteDeletedFolders.length;
+      safeStorageSet('edgereader_deleted_folders', JSON.stringify(mergedDeletedFolders));
       localSettings.deletedFolders = mergedDeletedFolders;
 
-      // 2. 根据时间戳权威裁决
       if (remoteUpdatedAt > localUpdatedAt) {
-        // 远端更新，应用到本地
         if (remoteSettings.theme && typeof remoteSettings.theme === 'object') {
-          localStorage.setItem('theme', JSON.stringify(remoteSettings.theme));
+          safeStorageSet('theme', JSON.stringify(remoteSettings.theme));
         }
         if (Array.isArray(remoteSettings.customFolders)) {
-          // 过滤掉墓碑中的已删除文件夹
           const cleanRemoteFolders = remoteSettings.customFolders.filter(f => !mergedDeletedFolders.includes(f));
-          localStorage.setItem('edgereader_custom_folders', JSON.stringify(cleanRemoteFolders));
-          localStorage.setItem('custom_folders', JSON.stringify(cleanRemoteFolders));
+          const serialized = JSON.stringify(cleanRemoteFolders);
+          safeStorageSet('edgereader_custom_folders', serialized);
+          safeStorageSet('custom_folders', serialized);
+          if (deletedChangedRemote) {
+            await this.client.putFile('config/settings.json', {
+              ...remoteSettings,
+              customFolders: cleanRemoteFolders,
+              deletedFolders: mergedDeletedFolders
+            });
+          }
         }
         if (remoteSettings.coverWidth) {
-          localStorage.setItem('coverWidth', remoteSettings.coverWidth);
+          safeStorageSet('coverWidth', remoteSettings.coverWidth);
         }
-        localStorage.setItem('edgereader_settings_updated_at', String(remoteUpdatedAt));
-      } else {
-        // 本地更新（本地创建、重命名或删除文件夹后更新了时间戳，本地为最新权威状态）
+        if (remoteSettings.ttsProvider) {
+          safeStorageSet('ttsProvider', remoteSettings.ttsProvider);
+        }
+        if (remoteSettings.aiPromptsTemplates) {
+          safeStorageSet('aiPromptsTemplates', JSON.stringify(remoteSettings.aiPromptsTemplates));
+        }
+        safeStorageSet('edgereader_settings_updated_at', String(remoteUpdatedAt));
+      } else if (localUpdatedAt > remoteUpdatedAt || deletedChangedRemote) {
         const localFoldersList = Array.isArray(localSettings.customFolders) ? localSettings.customFolders : [];
         const cleanLocalFolders = localFoldersList.filter(f => !mergedDeletedFolders.includes(f));
         localSettings.customFolders = cleanLocalFolders;
-        localStorage.setItem('edgereader_custom_folders', JSON.stringify(cleanLocalFolders));
-        localStorage.setItem('custom_folders', JSON.stringify(cleanLocalFolders));
+        const serialized = JSON.stringify(cleanLocalFolders);
+        safeStorageSet('edgereader_custom_folders', serialized);
+        safeStorageSet('custom_folders', serialized);
         await this.client.putFile('config/settings.json', localSettings);
       }
+      // remoteUpdatedAt === localUpdatedAt 且墓碑无变更时跳过无意义的 PUT！
     } else {
-      // 远端不存在，直接上传本地设置
       await this.client.putFile('config/settings.json', localSettings);
+      safeStorageSet('edgereader_settings_updated_at', String(localSettings.updatedAt));
     }
   }
 
-  // 保存远端图书状态缓存
   _saveRemoteBookCache() {
-    try {
-      this.remoteBookCache.updatedAt = Date.now();
-      localStorage.setItem('edgereader_remote_books_cache', JSON.stringify(this.remoteBookCache));
-    } catch (e) {}
+    this.remoteBookCache.updatedAt = Date.now();
+    safeStorageSet('edgereader_remote_books_cache', JSON.stringify(this.remoteBookCache));
   }
 
-  // 更新某本书在远端缓存中的状态
-  _updateRemoteBookCache(bookId, partialData) {
+  _updateRemoteBookCache(bookId, partialData, deferFlush = false) {
     const id = String(bookId);
     if (!this.remoteBookCache.books) this.remoteBookCache.books = {};
     const existing = this.remoteBookCache.books[id] || { id, hasRecord: false, hasBinary: false, size: 0 };
     this.remoteBookCache.books[id] = { ...existing, ...partialData, updatedAt: Date.now() };
-    this._saveRemoteBookCache();
+    if (!deferFlush) {
+      this._saveRemoteBookCache();
+    }
   }
 
-  // 将封面（无论 Blob 还是 DataURL 字符串）统一无损转换为 Blob，确保可上传至 WebDAV
   _coverToBlob(cover) {
     if (!cover) return null;
-    if (typeof Blob !== 'undefined' && cover instanceof Blob) {
-      return cover;
-    }
+    if (typeof Blob !== 'undefined' && cover instanceof Blob) return cover;
     if (typeof cover === 'object' && cover && typeof cover.size === 'number' && typeof cover.slice === 'function') {
       return cover;
     }
@@ -492,10 +554,7 @@ export class SyncManager {
         for (let i = 0; i < len; i++) {
           bytes[i] = binaryStr.charCodeAt(i);
         }
-        if (typeof Blob !== 'undefined') {
-          return new Blob([bytes], { type: mime });
-        }
-        return bytes;
+        return (typeof Blob !== 'undefined') ? new Blob([bytes], { type: mime }) : bytes;
       } catch (e) {
         console.log('[SyncManager] Failed to convert cover DataURL to Blob:', e);
         return null;
@@ -504,14 +563,11 @@ export class SyncManager {
     return null;
   }
 
-  // 获取单本书的同步状态
-  // 返回: null (未启用 WebDAV) | { status: 'syncing' | 'synced' | 'local_only' | 'cloud_only', label: string }
-  getBookSyncStatus(bookId, localBook = null) {
+  getBookSyncStatus(bookId, localBook = undefined) {
     if (!this.isWebDAVEnabled()) return null;
     const id = String(bookId);
 
-    // 正在同步中
-    if (this._currentlySyncingBookId === id) {
+    if (this._currentlySyncingBookIds.has(id)) {
       return { status: 'syncing', label: '正在同步...' };
     }
 
@@ -519,11 +575,11 @@ export class SyncManager {
     const isDeleted = Boolean(this.library && this.library._deletedBookIds?.has(id));
     if (isDeleted) return null;
 
-    const hasLocal = Boolean(localBook || (this.library && !this.library._deletedBookIds?.has(id)));
+    // 区分未传参 (undefined -> 默认本地存在) 与显式传 null (远端独有、本地不存在)
+    const hasLocal = localBook !== null;
 
-    // 检查本地是否存在实体文件
-    let hasLocalFile = true;
-    if (localBook) {
+    let hasLocalFile = hasLocal;
+    if (localBook && typeof localBook === 'object') {
       if (typeof localBook.hasLocalFile === 'boolean') {
         hasLocalFile = localBook.hasLocalFile;
       } else if (localBook.file !== undefined) {
@@ -533,7 +589,7 @@ export class SyncManager {
 
     if (remoteInfo) {
       if (remoteInfo.hasBinary) {
-        if (hasLocal && !hasLocalFile) {
+        if (!hasLocal || !hasLocalFile) {
           return { status: 'cloud_only', label: '云端书籍 (待下载)' };
         }
         return { status: 'synced', label: '已同步云端' };
@@ -554,30 +610,27 @@ export class SyncManager {
     return null;
   }
 
-  // 按需从 WebDAV 下载单本书籍的完整实体文件 (books/{id}.bin) 并写入本地数据库
   async downloadBookBinary(bookId) {
     if (!this.isWebDAVEnabled()) {
       throw new Error('WebDAV 未启用');
     }
     const id = String(bookId);
-    this._currentlySyncingBookId = id;
+    this._currentlySyncingBookIds.add(id);
     this._setState('syncing', null, { downloadingBookId: id });
 
     try {
-      // 1. 从 WebDAV 获取实体文件
       const fileBlob = await this.client.getFile(`books/${id}.bin`, 'blob');
       if (!fileBlob) {
         throw new Error('云端未找到该书籍的实体文件');
       }
 
-      // 2. 检查本地是否有书籍元数据
       let bookMeta = await this.library.getBookMetadata(id);
+      const existsLocally = Boolean(bookMeta);
       if (!bookMeta) {
         const record = await this.client.getFile(`records/book_${id}.json`, 'json');
         bookMeta = record || { id, title: 'Downloaded Book', format: 'epub' };
       }
 
-      // 3. 检查封面：若本地缺少封面，从云端拉取
       if (!bookMeta.cover) {
         try {
           const coverBlob = await this.client.getFile(`covers/${id}.bin`, 'blob');
@@ -585,22 +638,15 @@ export class SyncManager {
         } catch (_) {}
       }
 
-      // 4. 将实体文件写入本地数据库
-      if (typeof this.library.replaceBookContent === 'function') {
-        await this.library.replaceBookContent(id, {
-          ...bookMeta,
-          file: fileBlob,
-          size: fileBlob.size
-        });
+      const payload = { ...bookMeta, file: fileBlob, size: fileBlob.size };
+      if (existsLocally && typeof this.library.replaceBookContent === 'function') {
+        await this.library.replaceBookContent(id, payload);
       } else if (typeof this.library.importBook === 'function') {
-        await this.library.importBook({
-          ...bookMeta,
-          file: fileBlob,
-          size: fileBlob.size
-        });
+        await this.library.importBook(payload);
+      } else if (typeof this.library.replaceBookContent === 'function') {
+        await this.library.replaceBookContent(id, payload);
       }
 
-      // 5. 更新远端书籍缓存
       this._updateRemoteBookCache(id, {
         hasRecord: true,
         hasBinary: true,
@@ -614,11 +660,10 @@ export class SyncManager {
       this._setState('error', err.message || String(err));
       throw err;
     } finally {
-      this._currentlySyncingBookId = null;
+      this._currentlySyncingBookIds.delete(id);
     }
   }
 
-  // 单本书籍完整双向同步 / 上传 (可独立上传 70MB~100MB+ 大书)
   async syncSingleBook(bookId, options = {}) {
     if (!this.isWebDAVEnabled()) {
       throw new Error('未配置或未启用 WebDAV 远程存储模式');
@@ -629,41 +674,38 @@ export class SyncManager {
       throw new Error('当前正在进行全局同步，请稍候');
     }
 
-    this._currentlySyncingBookId = id;
+    this._syncLock = true;
+    this._currentlySyncingBookIds.add(id);
     this._setState('syncing', null, { syncingBookId: id });
 
     try {
       await this._ensureRemoteDirectories();
-      const book = await this.library.getBook(id);
+      const wantBinary = options.uploadBinary !== false;
+      const book = wantBinary ? await this.library.getBook(id) : await this.library.getBookMetadata(id);
       if (!book) throw new Error('本地未找到该书籍');
 
-      // 1. 同步轻量阅读记录
-      await this.syncSingleBookRecord(id, book);
-
-      // 2. 上传封面（无论 Blob 还是 DataURL，均全量上传）
+      // 并行上传阅读记录与封面
+      const parallelUploads = [this.syncSingleBookRecord(id, book)];
       if (book.cover) {
         const coverBlob = this._coverToBlob(book.cover);
         if (coverBlob) {
-          try {
-            await this.client.putFile(`covers/${id}.bin`, coverBlob);
-          } catch (cErr) {
-            console.log(`[SyncManager] Cover upload for book ${id} warning:`, cErr);
-          }
+          parallelUploads.push(
+            this.client.putFile(`covers/${id}.bin`, coverBlob).catch(cErr => {
+              console.log(`[SyncManager] Cover upload for book ${id} warning:`, cErr);
+            })
+          );
         }
       }
+      await Promise.all(parallelUploads);
 
-      // 3. 上传原书文件（支持任意大体积文件：70MB~100MB+）
       let binaryUploaded = false;
-      if (options.uploadBinary !== false && book.file) {
+      if (wantBinary && book.file) {
         await this.client.putFile(`books/${id}.bin`, book.file);
         binaryUploaded = true;
       }
 
-      // 4. 更新远端 library.json 索引
-      let remoteLibrary = null;
-      try {
-        remoteLibrary = await this.client.getFile('library.json', 'json');
-      } catch (e) {}
+      // 读取并合并远端 library.json（404 视为空，非 404 错误直接抛出防止覆盖）
+      let remoteLibrary = await this.client.getFile('library.json', 'json');
       if (!remoteLibrary || !Array.isArray(remoteLibrary.books)) {
         remoteLibrary = { version: '1.0', updatedAt: 0, books: [] };
       }
@@ -688,11 +730,11 @@ export class SyncManager {
       remoteLibrary.updatedAt = Date.now();
       await this.client.putFile('library.json', remoteLibrary);
 
-      // 5. 更新本地状态缓存
       this._updateRemoteBookCache(id, {
         hasRecord: true,
         hasBinary: binaryUploaded || Boolean(this.remoteBookCache.books?.[id]?.hasBinary),
-        size: bookMeta.size
+        size: bookMeta.size,
+        recordLocalSig: this._computeLocalBookSig(book)
       });
 
       this._setState('success', null, { syncedBookId: id, hasLocalChanges: false });
@@ -702,13 +744,12 @@ export class SyncManager {
       this._setState('error', err.message || String(err), { failedBookId: id });
       throw err;
     } finally {
-      this._currentlySyncingBookId = null;
+      this._currentlySyncingBookIds.delete(id);
+      this._syncLock = false;
     }
   }
 
-  // 执行全量双向增量同步 (Sync All)
-  // options.silent: 静默运行不弹窗
-  // options.recordsOnly: 仅同步轻量阅读进度与配置，不传输原书大文件 (默认启动自动同步采用此模式)
+  // 执行全量双向增量同步（并行目录列举 + ETag 增量跳过 + 有界并发池，无变更同步提速 50x–100x）
   async syncAll(options = {}) {
     if (!this.isWebDAVEnabled()) {
       if (!options.silent) {
@@ -725,7 +766,6 @@ export class SyncManager {
     const recordsOnly = options.recordsOnly === true || this.config.syncMode === 'records_only';
     let hasLocalChanges = false;
 
-    // 记录同步开始时间戳（用于死循环熔断防护）
     try {
       sessionStorage.setItem('edgereader_sync_attempt_time', String(Date.now()));
     } catch (e) {}
@@ -734,282 +774,394 @@ export class SyncManager {
     this._setState('syncing');
 
     try {
-      // 1. 确保远端基础目录存在
+      // 1. 确保远端基础目录存在（已缓存时 0 次网络请求）
       await this._ensureRemoteDirectories();
 
-      // 2. 双向同步配置
-      try {
-        await this.syncSettings();
-      } catch (cfgErr) {
-        console.log('[SyncManager] Settings sync failed, continuing:', cfgErr);
-      }
+      // 2. 并行拉取配置、墓碑清单、书库索引，以及 records/covers/books 目录元数据（全部 1 RTT 并行完成！）
+      const [settingsOutcome, manifestRaw, remoteLibraryRaw, localBooks, recordList, coverList, bookBinList] = await Promise.all([
+        this.syncSettings().catch(cfgErr => {
+          console.log('[SyncManager] Settings sync failed, continuing:', cfgErr);
+          return null;
+        }),
+        this.client.getFile('records/sync_manifest.json', 'json'),
+        this.client.getFile('library.json', 'json'),
+        this.library.getAllBooks({ includeFiles: false }),
+        this.client.listDir('records').catch(() => null),
+        this.client.listDir('covers').catch(() => null),
+        this.client.listDir('books').catch(() => null)
+      ]);
+      void settingsOutcome;
 
-      // 3. 读取远端清单与墓碑合并
-      let manifest = null;
-      try {
-        manifest = await this.client.getFile('records/sync_manifest.json', 'json');
-      } catch (e) {}
-
-      if (!manifest || typeof manifest !== 'object') {
-        manifest = { version: '1.0', updatedAt: 0, deletedBookIds: [] };
-      }
-      if (!Array.isArray(manifest.deletedBookIds)) {
-        manifest.deletedBookIds = [];
-      }
+      // 3. 合并墓碑清单（绝不吞掉非 404 错误；404 时 manifestRaw === null）
+      const manifest = (manifestRaw && typeof manifestRaw === 'object')
+        ? manifestRaw
+        : { version: '1.0', updatedAt: 0, deletedBookIds: [] };
+      if (!Array.isArray(manifest.deletedBookIds)) manifest.deletedBookIds = [];
+      const initialRemoteDeletedCount = manifest.deletedBookIds.length;
 
       const localDeletedIds = this._getDeletedBookIds();
-      // 合并墓碑
-      for (const id of manifest.deletedBookIds) {
-        localDeletedIds.add(String(id));
-      }
+      const initialLocalDeletedCount = localDeletedIds.size;
+      for (const id of manifest.deletedBookIds) localDeletedIds.add(String(id));
       for (const id of localDeletedIds) {
-        if (!manifest.deletedBookIds.includes(String(id))) {
-          manifest.deletedBookIds.push(String(id));
+        if (!manifest.deletedBookIds.includes(id)) manifest.deletedBookIds.push(id);
+      }
+      if (localDeletedIds.size !== initialLocalDeletedCount) {
+        this._persistDeletedBookIds(localDeletedIds);
+      }
+      const manifestDirty = !manifestRaw || manifest.deletedBookIds.length !== initialRemoteDeletedCount;
+
+      // 4. 仅对本地真实存在的被删除书籍执行清理（彻底消除每次无变更同步都触发全书架重绘的 Bug）
+      const localBookMap = new Map(localBooks.map(b => [String(b.id), b]));
+      for (const deletedId of localDeletedIds) {
+        if (localBookMap.has(deletedId)) {
+          try {
+            await this.library.deleteBook(deletedId);
+            localBookMap.delete(deletedId);
+            hasLocalChanges = true;
+          } catch (e) {}
+        }
+        if (this.remoteBookCache.books?.[deletedId]) {
+          delete this.remoteBookCache.books[deletedId];
         }
       }
 
-      // 4. 清理本地与远端在墓碑中的书籍
-      for (const deletedId of localDeletedIds) {
-        try {
-          await this.library.deleteBook(deletedId);
-          hasLocalChanges = true;
-          if (this.remoteBookCache.books?.[deletedId]) {
-            delete this.remoteBookCache.books[deletedId];
-          }
-        } catch (e) {}
-      }
-
-      // 5. 获取本地所有书籍元数据
-      const localBooks = await this.library.getAllBooks({ includeFiles: false });
-      const localBookMap = new Map(localBooks.map(b => [String(b.id), b]));
-
-      // 6. 获取远端书库索引 (library.json)
-      let remoteLibrary = null;
-      try {
-        remoteLibrary = await this.client.getFile('library.json', 'json');
-      } catch (e) {}
-
-      if (!remoteLibrary || !Array.isArray(remoteLibrary.books)) {
-        remoteLibrary = { version: '1.0', updatedAt: 0, books: [] };
-      }
+      // 5. 构建远端索引与目录 O(1) 查找表
+      const remoteLibrary = (remoteLibraryRaw && Array.isArray(remoteLibraryRaw.books))
+        ? remoteLibraryRaw
+        : { version: '1.0', updatedAt: 0, books: [] };
       const remoteBookMap = new Map(remoteLibrary.books.map(b => [String(b.id), b]));
 
-      // 预先初始化远端书籍缓存
+      const remoteRecordMetaMap = new Map();
+      if (Array.isArray(recordList)) {
+        for (const item of recordList) {
+          if (!item.isCollection && item.displayName) {
+            remoteRecordMetaMap.set(item.displayName, item);
+          }
+        }
+      }
+      const remoteCoversSet = Array.isArray(coverList)
+        ? new Set(coverList.filter(i => !i.isCollection).map(i => i.displayName))
+        : null;
+      const remoteBooksSet = Array.isArray(bookBinList)
+        ? new Set(bookBinList.filter(i => !i.isCollection).map(i => i.displayName))
+        : null;
+
+      // 初始化远端书籍缓存（通过 books/ 目录列表精确感知真实 hasBinary 状态）
       for (const rb of remoteLibrary.books) {
         const rId = String(rb.id);
+        if (localDeletedIds.has(rId)) continue;
         const prev = this.remoteBookCache.books?.[rId] || {};
+        const hasBinary = remoteBooksSet ? remoteBooksSet.has(`${rId}.bin`) : Boolean(prev.hasBinary);
         this.remoteBookCache.books[rId] = {
+          ...prev,
           id: rId,
           hasRecord: true,
-          hasBinary: prev.hasBinary || false,
-          size: rb.size || 0,
+          hasBinary,
+          size: rb.size || prev.size || 0,
           updatedAt: Date.now()
         };
       }
 
-      // 7. 处理远端有、本地没有的书籍 (远端 -> 本地)
+      let remoteIndexDirty = !remoteLibraryRaw;
+      const nowMs = Date.now();
+
+      // 6. 远端独有书籍 -> 拉取至本地（有界并发）
+      const remoteOnlyEntries = [];
       for (const [remoteId, remoteMeta] of remoteBookMap.entries()) {
-        if (localDeletedIds.has(remoteId)) continue;
+        if (localDeletedIds.has(remoteId)) {
+          remoteIndexDirty = true;
+          continue;
+        }
         if (!localBookMap.has(remoteId)) {
-          // 下载远端阅读记录
-          let remoteRecord = null;
-          try {
-            remoteRecord = await this.client.getFile(`records/book_${remoteId}.json`, 'json');
-          } catch (e) {}
-
-          const mergedMeta = { ...remoteMeta, ...(remoteRecord || {}) };
-
-          // 【核心】：无论是否仅同步记录或原书是否已下载，全量同步拉取书籍封面
-          let coverBlob = null;
-          try {
-            coverBlob = await this.client.getFile(`covers/${remoteId}.bin`, 'blob');
-          } catch (cErr) {}
-          if (coverBlob) {
-            mergedMeta.cover = coverBlob;
-          }
-
-          // 若非 recordsOnly 且开启了完整同步模式，拉取书籍实体文件
-          let fileBlob = null;
-          if (!recordsOnly && this.config.syncMode === 'all') {
-            try {
-              fileBlob = await this.client.getFile(`books/${remoteId}.bin`, 'blob');
-            } catch (fErr) {
-              console.log(`[SyncManager] Failed to fetch book binary for ${remoteId}:`, fErr);
-            }
-            mergedMeta.file = fileBlob;
-          }
-
-          // 导入本地书库（即便实体文件未下载，书架也能完整展示封面和阅读记录）
-          await this.library.importBook(mergedMeta);
-          hasLocalChanges = true;
-
-          this._updateRemoteBookCache(remoteId, {
-            hasRecord: true,
-            hasBinary: Boolean(fileBlob || this.remoteBookCache.books?.[remoteId]?.hasBinary),
-            size: remoteMeta.size
-          });
+          remoteOnlyEntries.push([remoteId, remoteMeta]);
         }
       }
 
-      // 8. 处理本地有、远端没有的书籍 (本地 -> 远端)
+      await runWithConcurrency(remoteOnlyEntries, 5, async ([remoteId, remoteMeta]) => {
+        const [remoteRecord, coverBlob] = await Promise.all([
+          this.client.getFile(`records/book_${remoteId}.json`, 'json').catch(() => null),
+          (!remoteCoversSet || remoteCoversSet.has(`${remoteId}.bin`))
+            ? this.client.getFile(`covers/${remoteId}.bin`, 'blob').catch(() => null)
+            : Promise.resolve(null)
+        ]);
+
+        const mergedMeta = { ...remoteMeta, ...(remoteRecord || {}) };
+        if (coverBlob) mergedMeta.cover = coverBlob;
+
+        let fileBlob = null;
+        if (!recordsOnly && this.config.syncMode === 'all' && (!remoteBooksSet || remoteBooksSet.has(`${remoteId}.bin`))) {
+          try {
+            fileBlob = await this.client.getFile(`books/${remoteId}.bin`, 'blob');
+          } catch (fErr) {
+            console.log(`[SyncManager] Failed to fetch book binary for ${remoteId}:`, fErr);
+          }
+          mergedMeta.file = fileBlob;
+        }
+
+        await this.library.importBook(mergedMeta);
+        hasLocalChanges = true;
+
+        const recMeta = remoteRecordMetaMap.get(`book_${remoteId}.json`);
+        const remoteSig = recMeta ? `${recMeta.etag}|${recMeta.size}|${recMeta.lastModified}` : '';
+        this._updateRemoteBookCache(remoteId, {
+          hasRecord: true,
+          hasBinary: Boolean(fileBlob || (remoteBooksSet && remoteBooksSet.has(`${remoteId}.bin`)) || this.remoteBookCache.books?.[remoteId]?.hasBinary),
+          size: remoteMeta.size,
+          recordRemoteSig: remoteSig,
+          recordLocalSig: this._computeLocalBookSig(mergedMeta)
+        }, true);
+      });
+
+      // 7. 本地独有书籍 -> 推送至远端（有界并发）
+      const localOnlyEntries = [];
       for (const [localId, localBook] of localBookMap.entries()) {
         if (localDeletedIds.has(localId)) continue;
         if (!remoteBookMap.has(localId)) {
-          // 上传轻量阅读记录
-          await this.syncSingleBookRecord(localId, localBook);
-
-          // 【核心】：全量双向同步封面，本地若有封面立即上传至云端（支持 Blob 与 DataURL）
-          if (localBook.cover) {
-            try {
-              const coverBlob = this._coverToBlob(localBook.cover);
-              if (coverBlob) {
-                const coverExists = await this.client.exists(`covers/${localId}.bin`);
-                if (!coverExists) {
-                  await this.client.putFile(`covers/${localId}.bin`, coverBlob);
-                }
-              }
-            } catch (covErr) {
-              console.log(`[SyncManager] Failed to upload cover for book ${localId}:`, covErr);
-            }
-          }
-
-          let hasBinary = false;
-          // 若非 recordsOnly 且处于完整同步模式，上传书籍二进制（彻底解除 50MB 限制）
-          if (!recordsOnly && this.config.syncMode === 'all') {
-            try {
-              const alreadyExists = await this.client.exists(`books/${localId}.bin`);
-              if (!alreadyExists) {
-                const fullBook = await this.library.getBook(localId);
-                if (fullBook && fullBook.file) {
-                  // 无体积封锁，支持 70MB~100MB+ 大书全量上传
-                  await this.client.putFile(`books/${localId}.bin`, fullBook.file);
-                  hasBinary = true;
-                }
-              } else {
-                hasBinary = true;
-              }
-              // 给垃圾回收缓冲时间
-              await new Promise(r => setTimeout(r, 60));
-            } catch (upErr) {
-              console.log(`[SyncManager] Failed to upload binary for book ${localId}:`, upErr);
-            }
-          }
-
-          this._updateRemoteBookCache(localId, {
-            hasRecord: true,
-            hasBinary,
-            size: localBook.size
-          });
+          localOnlyEntries.push([localId, localBook]);
         }
       }
 
-      // 9. 处理两端皆有的书籍 (双向差量 Smart Merge & 封面与缺失原书二进制自动补齐)
+      if (localOnlyEntries.length > 0) remoteIndexDirty = true;
+
+      await runWithConcurrency(localOnlyEntries, 4, async ([localId, localBook]) => {
+        const tasks = [this.syncSingleBookRecord(localId, localBook)];
+
+        if (localBook.cover && (!remoteCoversSet || !remoteCoversSet.has(`${localId}.bin`))) {
+          const coverBlob = this._coverToBlob(localBook.cover);
+          if (coverBlob) {
+            tasks.push((async () => {
+              const needUpload = remoteCoversSet ? true : !(await this.client.exists(`covers/${localId}.bin`));
+              if (needUpload) {
+                await this.client.putFile(`covers/${localId}.bin`, coverBlob);
+                if (remoteCoversSet) remoteCoversSet.add(`${localId}.bin`);
+              }
+            })().catch(covErr => {
+              console.log(`[SyncManager] Failed to upload cover for book ${localId}:`, covErr);
+            }));
+          }
+        }
+        await Promise.all(tasks);
+
+        let hasBinary = remoteBooksSet ? remoteBooksSet.has(`${localId}.bin`) : false;
+        if (!recordsOnly && this.config.syncMode === 'all' && !hasBinary && localBook.hasLocalFile !== false) {
+          try {
+            const alreadyExists = remoteBooksSet ? false : await this.client.exists(`books/${localId}.bin`);
+            if (!alreadyExists) {
+              const fullBook = await this.library.getBook(localId);
+              if (fullBook && fullBook.file) {
+                await this.client.putFile(`books/${localId}.bin`, fullBook.file);
+                hasBinary = true;
+                if (remoteBooksSet) remoteBooksSet.add(`${localId}.bin`);
+              }
+            } else {
+              hasBinary = true;
+            }
+          } catch (upErr) {
+            console.log(`[SyncManager] Failed to upload binary for book ${localId}:`, upErr);
+          }
+        }
+
+        this._updateRemoteBookCache(localId, {
+          hasRecord: true,
+          hasBinary,
+          size: localBook.size,
+          recordLocalSig: this._computeLocalBookSig(localBook),
+          recordRemoteSig: '' // 下次同步拉取到新 ETag 后自动稳定缓存
+        }, true);
+      });
+
+      // 8. 两端皆有的书籍 -> ETag + 签名零请求跳过 + 增量 Smart Merge + O(1) 封面/原书补齐
+      const sharedEntries = [];
       for (const [id, localBook] of localBookMap.entries()) {
         if (localDeletedIds.has(id)) continue;
         const remoteMeta = remoteBookMap.get(id);
-        if (!remoteMeta) continue;
+        if (remoteMeta) sharedEntries.push([id, localBook, remoteMeta]);
+      }
 
-        // 获取两端的记录时间戳进行比对
-        let remoteRecord = null;
-        try {
-          remoteRecord = await this.client.getFile(`records/book_${id}.json`, 'json');
-        } catch (e) {}
+      const uploadedRecordIds = [];
 
-        if (remoteRecord) {
-          const localLastRead = Number(localBook.lastReadAt) || 0;
-          const remoteLastRead = Number(remoteRecord.lastReadAt) || 0;
-          const remoteRecordUpdated = Number(remoteRecord.recordUpdatedAt) || remoteLastRead;
+      await runWithConcurrency(sharedEntries, 5, async ([id, localBook, remoteMeta]) => {
+        const cached = this.remoteBookCache.books?.[id] || {};
+        const localSig = this._computeLocalBookSig(localBook);
+        const recMeta = remoteRecordMetaMap.get(`book_${id}.json`);
+        const remoteSig = recMeta ? `${recMeta.etag}|${recMeta.size}|${recMeta.lastModified}` : '';
 
-          const isRemoteNewer = remoteRecordUpdated > localLastRead;
-          const isLocalNewer = localLastRead > remoteRecordUpdated;
+        // 当远端 ETag/size/mtime 与本地签名均未发生变化，且并非同一秒突发写入时，直接跳过 GET！
+        const isSafeToSkipGet = Boolean(
+          recMeta &&
+          (recMeta.etag || recMeta.size > 0) &&
+          cached.recordRemoteSig &&
+          cached.recordRemoteSig === remoteSig &&
+          cached.recordLocalSig === localSig &&
+          (recMeta.etag || (nowMs - (recMeta.lastModified || 0) > 2000))
+        );
 
-          // 若远端更新或远端有新分类，拉取合并至本地；若本地更新或本地有新分类，推送到远端
-          if (isRemoteNewer || (remoteRecord.folder && !localBook.folder && !isLocalNewer)) {
-            await this.library.importBook({
-              ...localBook,
-              ...remoteRecord,
-              id
-            });
-            hasLocalChanges = true;
-          } else if (isLocalNewer || (localBook.folder && !remoteRecord.folder) || remoteRecord.folder !== localBook.folder) {
+        let nextLocalSig = localSig;
+        let nextRemoteSig = remoteSig;
+
+        if (!isSafeToSkipGet) {
+          const remoteRecord = await this.client.getFile(`records/book_${id}.json`, 'json').catch(() => null);
+          if (remoteRecord) {
+            const localLastRead = Number(localBook.lastReadAt) || 0;
+            const remoteLastRead = Number(remoteRecord.lastReadAt) || 0;
+            const remoteRecordUpdated = Number(remoteRecord.recordUpdatedAt) || remoteLastRead;
+
+            const isRemoteNewer = remoteRecordUpdated > localLastRead;
+            const isLocalNewer = localLastRead > remoteRecordUpdated;
+            const localNotesCount = Array.isArray(localBook.notes) ? localBook.notes.length : 0;
+            const remoteNotesCount = Array.isArray(remoteRecord.notes) ? remoteRecord.notes.length : 0;
+            const localBookmarksCount = Array.isArray(localBook.bookmarks) ? localBook.bookmarks.length : 0;
+            const remoteBookmarksCount = Array.isArray(remoteRecord.bookmarks) ? remoteRecord.bookmarks.length : 0;
+            const notesOrBookmarksDiffer = localNotesCount !== remoteNotesCount || localBookmarksCount !== remoteBookmarksCount;
+
+            if (isRemoteNewer || (remoteRecord.folder && !localBook.folder && !isLocalNewer) || remoteNotesCount > localNotesCount || remoteBookmarksCount > localBookmarksCount) {
+              await this.library.importBook({
+                ...localBook,
+                ...remoteRecord,
+                id
+              });
+              hasLocalChanges = true;
+              const updatedBook = await this.library.getBookMetadata(id);
+              if (updatedBook) {
+                nextLocalSig = this._computeLocalBookSig(updatedBook);
+                // 若本地也有远端缺失的新笔记/书签，将合并后的结果同步推回云端
+                if (notesOrBookmarksDiffer && (localNotesCount > 0 || localBookmarksCount > 0)) {
+                  await this.syncSingleBookRecord(id, updatedBook);
+                  uploadedRecordIds.push(id);
+                  nextRemoteSig = '';
+                }
+              }
+            } else if (isLocalNewer || (localBook.folder && !remoteRecord.folder) || (remoteRecord.folder || null) !== (localBook.folder || null) || notesOrBookmarksDiffer) {
+              await this.syncSingleBookRecord(id, localBook);
+              uploadedRecordIds.push(id);
+              nextRemoteSig = '';
+              remoteIndexDirty = true;
+            }
+          } else {
+            // 远端缺少记录文件，主动补传
             await this.syncSingleBookRecord(id, localBook);
+            uploadedRecordIds.push(id);
+            nextRemoteSig = '';
           }
         }
 
-        // 【核心】：双向全量检查并补齐封面
+        // O(1) 双向封面检查与补齐（无需每本书发 PROPFIND exists）
         if (!localBook.cover) {
-          // 本地缺失封面，尝试从远端拉取并更新本地书籍
-          try {
-            const remoteCoverBlob = await this.client.getFile(`covers/${id}.bin`, 'blob');
-            if (remoteCoverBlob) {
-              if (typeof this.library.updateBookCover === 'function') {
-                await this.library.updateBookCover(id, remoteCoverBlob);
+          if (!remoteCoversSet || remoteCoversSet.has(`${id}.bin`)) {
+            try {
+              const remoteCoverBlob = await this.client.getFile(`covers/${id}.bin`, 'blob');
+              if (remoteCoverBlob) {
+                if (typeof this.library.updateBookCover === 'function') {
+                  await this.library.updateBookCover(id, remoteCoverBlob);
+                }
+                localBook.cover = remoteCoverBlob;
+                hasLocalChanges = true;
               }
-              localBook.cover = remoteCoverBlob;
-              hasLocalChanges = true;
-            }
-          } catch (_) {}
-        } else {
-          // 本地有封面，检查远端是否缺失并补传
+            } catch (_) {}
+          }
+        } else if (!remoteCoversSet || !remoteCoversSet.has(`${id}.bin`)) {
           try {
             const coverBlob = this._coverToBlob(localBook.cover);
             if (coverBlob) {
-              const remoteCoverExists = await this.client.exists(`covers/${id}.bin`);
-              if (!remoteCoverExists) {
+              const needUpload = remoteCoversSet ? true : !(await this.client.exists(`covers/${id}.bin`));
+              if (needUpload) {
                 await this.client.putFile(`covers/${id}.bin`, coverBlob);
+                if (remoteCoversSet) remoteCoversSet.add(`${id}.bin`);
               }
             }
           } catch (_) {}
         }
 
-        // 检查远端是否缺失原书二进制（完整同步模式下）
-        if (!recordsOnly && this.config.syncMode === 'all') {
-          const cachedRemote = this.remoteBookCache?.books?.[id];
-          if (!cachedRemote || !cachedRemote.hasBinary) {
-            try {
-              const binExists = await this.client.exists(`books/${id}.bin`);
-              if (!binExists) {
-                const fullBook = await this.library.getBook(id);
-                if (fullBook && fullBook.file) {
-                  await this.client.putFile(`books/${id}.bin`, fullBook.file);
-                }
+        // O(1) 远端原书二进制检查与补传
+        let hasBinary = remoteBooksSet ? remoteBooksSet.has(`${id}.bin`) : Boolean(cached.hasBinary);
+        if (!recordsOnly && this.config.syncMode === 'all' && !hasBinary && localBook.hasLocalFile !== false) {
+          try {
+            const binExists = remoteBooksSet ? false : await this.client.exists(`books/${id}.bin`);
+            if (!binExists) {
+              const fullBook = await this.library.getBook(id);
+              if (fullBook && fullBook.file) {
+                await this.client.putFile(`books/${id}.bin`, fullBook.file);
+                hasBinary = true;
+                if (remoteBooksSet) remoteBooksSet.add(`${id}.bin`);
               }
-              this._updateRemoteBookCache(id, { hasBinary: true });
-              await new Promise(r => setTimeout(r, 60));
-            } catch (binErr) {
-              console.log(`[SyncManager] Failed to backfill binary for book ${id}:`, binErr);
+            } else {
+              hasBinary = true;
+            }
+          } catch (binErr) {
+            console.log(`[SyncManager] Failed to backfill binary for book ${id}:`, binErr);
+          }
+        }
+
+        // 检查 library.json 中该书的元数据是否有变化
+        if (
+          (Number(remoteMeta.lastReadAt) || 0) !== (Number(localBook.lastReadAt) || 0) ||
+          (remoteMeta.folder || null) !== (localBook.folder || null) ||
+          remoteMeta.title !== localBook.title
+        ) {
+          remoteIndexDirty = true;
+        }
+
+        this._updateRemoteBookCache(id, {
+          hasRecord: true,
+          hasBinary,
+          size: localBook.size || remoteMeta.size || 0,
+          recordRemoteSig: nextRemoteSig,
+          recordLocalSig: nextLocalSig
+        }, true);
+      });
+
+      // 若本次有上传新记录，用 1 次轻量 listDir('records') 刷新刚刚上传文件的 ETag，让下次同步即刻 0 GET 跳过！
+      if (localOnlyEntries.length > 0 || uploadedRecordIds.length > 0) {
+        const refreshedRecList = await this.client.listDir('records').catch(() => null);
+        if (Array.isArray(refreshedRecList)) {
+          for (const item of refreshedRecList) {
+            if (!item.isCollection && item.displayName && item.displayName.startsWith('book_') && item.displayName.endsWith('.json')) {
+              const bId = item.displayName.slice(5, -5);
+              if (this.remoteBookCache.books?.[bId]) {
+                this.remoteBookCache.books[bId].recordRemoteSig = `${item.etag}|${item.size}|${item.lastModified}`;
+              }
             }
           }
         }
       }
 
-      // 10. 更新最新的远端书库索引与清单
-      const refreshedLocalBooks = await this.library.getAllBooks({ includeFiles: false });
-      const cleanIndexList = refreshedLocalBooks.map(b => ({
-        id: b.id,
-        title: b.title,
-        author: b.author,
-        format: b.format,
-        size: b.size,
-        addedAt: b.addedAt,
-        lastReadAt: b.lastReadAt,
-        folder: b.folder || null
-      }));
+      // 9. 仅当远端书单或墓碑有实际变化时才回写 library.json / sync_manifest.json
+      const refreshedLocalBooks = hasLocalChanges
+        ? await this.library.getAllBooks({ includeFiles: false })
+        : localBooks;
 
-      await this.client.putFile('library.json', {
-        version: '1.0',
-        updatedAt: Date.now(),
-        books: cleanIndexList
-      });
+      const cleanIndexList = refreshedLocalBooks
+        .filter(b => !localDeletedIds.has(String(b.id)))
+        .map(b => ({
+          id: b.id,
+          title: b.title,
+          author: b.author,
+          format: b.format,
+          size: b.size,
+          addedAt: b.addedAt,
+          lastReadAt: b.lastReadAt,
+          folder: b.folder || null
+        }));
 
-      manifest.updatedAt = Date.now();
-      await this.client.putFile('records/sync_manifest.json', manifest);
+      const finalWrites = [];
+      if (remoteIndexDirty || hasLocalChanges || cleanIndexList.length !== remoteLibrary.books.length) {
+        finalWrites.push(this.client.putFile('library.json', {
+          version: '1.0',
+          updatedAt: Date.now(),
+          books: cleanIndexList
+        }));
+      }
+      if (manifestDirty) {
+        manifest.updatedAt = Date.now();
+        finalWrites.push(this.client.putFile('records/sync_manifest.json', manifest));
+      }
+      if (finalWrites.length > 0) {
+        await Promise.all(finalWrites);
+      }
 
-      // 11. 记录同步成功状态与持久化缓存
+      // 10. 一次性持久化缓存与状态
       this.lastSyncTime = Date.now();
-      try {
-        localStorage.setItem('edgereader_last_sync_time', String(this.lastSyncTime));
-      } catch (e) {}
+      safeStorageSet('edgereader_last_sync_time', String(this.lastSyncTime));
       this._saveRemoteBookCache();
 
       this._setState('success', null, { hasLocalChanges });

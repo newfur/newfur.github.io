@@ -5,10 +5,14 @@
  */
 (function() {
   try {
+    var ALLOWED_THEMES = { light: 1, dark: 1, sepia: 1, mint: 1, oled: 1, sakura: 1, ocean: 1, slate: 1 };
     var theme = null;
     var raw = localStorage.getItem('theme');
     if (raw) {
       try { theme = JSON.parse(raw); } catch (e) { theme = raw; }
+    }
+    if (typeof theme !== 'string' || !ALLOWED_THEMES[theme]) {
+      theme = null;
     }
     if (!theme && window.matchMedia) {
       theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'mint';
@@ -16,12 +20,10 @@
     theme = theme || 'mint';
     var themeClass = 'theme-' + theme;
 
-    // 1. 立即同步套用於 <html> 根元素，使 CSS 變數立即生效
     if (document.documentElement) {
       document.documentElement.classList.add(themeClass);
     }
 
-    // 2. 監聽 <body> 元素的掛載，於首幀繪製前同步添加主題 class
     if (document.body) {
       document.body.classList.add(themeClass);
     } else {
@@ -38,7 +40,7 @@
         if (document.body && !document.body.classList.contains(themeClass)) {
           document.body.classList.add(themeClass);
         }
-      });
+      }, { once: true });
     }
   } catch (e) {}
 })();

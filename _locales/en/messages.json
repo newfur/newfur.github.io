@@ -1125,5 +1125,42 @@
         "content": "$1"
       }
     }
+  },
+  "no_book_open": {
+    "message": "No book is currently open"
+  },
+  "author_title": {
+    "message": "Author"
+  },
+  "error": {
+    "message": "Error"
+  },
+  "cloud_book_download_prompt": {
+    "message": "\"$title$\" is backed up on WebDAV cloud and not yet downloaded locally.\nDownload the book now and open it for reading?",
+    "placeholders": {
+      "title": {
+        "content": "$1"
+      }
+    }
+  },
+  "downloading_from_cloud": {
+    "message": "Downloading from cloud..."
+  },
+  "download_success": {
+    "message": "Download complete, opening book..."
+  },
+  "cloud_download_failed": {
+    "message": "Cloud download failed: "
+  },
+  "failed_load_chapter": {
+    "message": "Failed to load chapter"
+  },
+  "books_count": {
+    "message": "$count$ books",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
   }
 }

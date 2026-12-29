@@ -1122,5 +1122,42 @@
         "content": "$1"
       }
     }
+  },
+  "no_book_open": {
+    "message": "目前未開啟書籍"
+  },
+  "author_title": {
+    "message": "作者"
+  },
+  "error": {
+    "message": "錯誤"
+  },
+  "cloud_book_download_prompt": {
+    "message": "《$title$》已在 WebDAV 雲端備份，本機尚未下載實體檔案。\n是否立即從雲端下載原書並開啟閱讀？",
+    "placeholders": {
+      "title": {
+        "content": "$1"
+      }
+    }
+  },
+  "downloading_from_cloud": {
+    "message": "正在從雲端下載原書..."
+  },
+  "download_success": {
+    "message": "下載完成，正在載入書籍..."
+  },
+  "cloud_download_failed": {
+    "message": "雲端下載失敗："
+  },
+  "failed_load_chapter": {
+    "message": "章節載入失敗"
+  },
+  "books_count": {
+    "message": "$count$ 本書",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
   }
 }

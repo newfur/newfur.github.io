@@ -54,4 +54,15 @@ if (fs.existsSync(pbxprojPath)) {
   fs.writeFileSync(pbxprojPath, content, 'utf8');
 }
 
+// Update reader/reader.html fallback version display
+const readerHtmlPath = path.join(rootDir, 'reader/reader.html');
+if (fs.existsSync(readerHtmlPath)) {
+  let html = fs.readFileSync(readerHtmlPath, 'utf8');
+  html = html.replace(
+    /(<span id="about-version-display">)v[^<]+(<\/span>)/,
+    `$1v${newVersion}$2`
+  );
+  fs.writeFileSync(readerHtmlPath, html, 'utf8');
+}
+
 console.log(`[Version Bump] Version updated to ${newVersion}`);

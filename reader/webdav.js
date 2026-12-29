@@ -1,6 +1,31 @@
 // reader/webdav.js
-// 跨平台 WebDAV 客户端驱动
-// 支持浏览器原生 fetch、Chrome MV3 扩展环境以及 Capacitor 原生穿透 (iOS / Android)
+// 跨平台 WebDAV 客户端驱动（目录缓存、乐观 PUT、安全 404/超时处理、扩展大文件直连流式传输）
+
+const MINIMAL_PROPFIND_BODY =
+  '<?xml version="1.0" encoding="utf-8"?>' +
+  '<d:propfind xmlns:d="DAV:"><d:prop>' +
+  '<d:displayname/><d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getetag/>' +
+  '</d:prop></d:propfind>';
+
+function decodeXmlEntities(str) {
+  if (!str || !str.includes('&')) return str;
+  return str
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'");
+}
+
+function getHeaderCaseInsensitive(headers, name) {
+  if (!headers) return null;
+  if (typeof headers.get === 'function') return headers.get(name);
+  const target = name.toLowerCase();
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === target) return headers[k];
+  }
+  return null;
+}
 
 export class WebDAVClient {
   constructor(options = {}) {
@@ -25,6 +50,7 @@ export class WebDAVClient {
     this.password = password;
     this.remotePath = this._normalizeRemotePath(options.remotePath || '/EdgeReader');
     this.timeout = options.timeout || 30000;
+    this._ensuredDirs = new Set(); // 已确认存在的远端目录缓存，消除重复 PROPFIND 风暴
 
     // 智能去重：若 endpoint 末尾已经包含了 remotePath，防止形成 /EdgeReader/EdgeReader 双重路径
     if (this.remotePath && this.remotePath !== '/' && this.endpoint.endsWith(this.remotePath)) {
@@ -49,15 +75,16 @@ export class WebDAVClient {
     return `WebDAV ${action} ${relativePath} failed with status ${status}: ${statusText || ''}`;
   }
 
-  // 规范化远端根路径，确保以 / 开头，无末尾 /
+  // 规范化远端根路径，确保以 / 开头，保留单 '/'
   _normalizeRemotePath(p) {
     if (!p) return '/EdgeReader';
     let clean = p.trim().replace(/\\/g, '/');
     if (!clean.startsWith('/')) clean = '/' + clean;
-    return clean.replace(/\/+$/, '');
+    clean = clean.replace(/\/+$/, '');
+    return clean || '/';
   }
 
-  // 构造 HTTP Authorization 请求头（安全 UTF-8 编码，防止特殊字符或密码损坏）
+  // 构造 HTTP Authorization 请求头（安全 UTF-8 编码）
   _getAuthHeader() {
     if (!this.username && !this.password) return null;
     const cred = `${this.username}:${this.password}`;
@@ -83,28 +110,21 @@ export class WebDAVClient {
 
   // 拼接并对 URL 路径进行安全编码（保留 / 分隔符）
   buildUrl(relativePath = '') {
-    let combined = this.remotePath;
+    let combined = this.remotePath === '/' ? '' : this.remotePath;
     if (relativePath) {
       const rel = relativePath.startsWith('/') ? relativePath : '/' + relativePath;
       combined += rel;
     }
-    // 拆分各级路径并做 URL encode
+    if (!combined) combined = '/';
     const segments = combined.split('/').map(seg => encodeURIComponent(seg));
     const encodedPath = segments.join('/');
     return `${this.endpoint}${encodedPath}`;
   }
 
-  // 判断是否处于 Capacitor 原生环境 (可使用 CapacitorHttp 规避浏览器 CORS 限制)
   _isCapacitorNative() {
-    if (typeof window !== 'undefined' && window.Capacitor && window.Capacitor.Plugins) {
-      if (window.Capacitor.Plugins.CapacitorHttp) {
-        return true;
-      }
-    }
-    return false;
+    return Boolean(typeof window !== 'undefined' && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.CapacitorHttp);
   }
 
-  // 判断是否处于 Chrome Extension 环境（可使用 Service Worker 彻底规避 CORS OPTIONS 预检与 Cookie 干扰）
   _isExtensionEnv() {
     return typeof chrome !== 'undefined' && Boolean(chrome.runtime && chrome.runtime.sendMessage && chrome.runtime.id);
   }
@@ -119,7 +139,7 @@ export class WebDAVClient {
 
     const effectiveTimeout = timeout || this.timeout;
 
-    // 1. 在 Capacitor 原生环境下（iOS / Android 原生发包，免受任何同源策略与 CORS 限制）
+    // 1. Capacitor 原生环境
     if (this._isCapacitorNative()) {
       if (body instanceof Blob && body.size > 5 * 1024 * 1024 && typeof window.CapacitorWebFetch === 'function') {
         try {
@@ -132,23 +152,32 @@ export class WebDAVClient {
             timeout: effectiveTimeout,
             fetchFn: window.CapacitorWebFetch
           });
-          if (streamRes && streamRes.ok) {
+          // 只要收到了有效 HTTP 响应（包含 401/403/404/413/500），绝不降级重复 Base64 上传大文件
+          if (streamRes && typeof streamRes.status === 'number' && streamRes.status > 0) {
             return streamRes;
           }
         } catch (streamErr) {
-          // Native streaming fetch fallback to CapacitorHttp
+          // 仅网络/CORS 异常才降级到 CapacitorHttp
         }
       }
       return this._requestCapacitor({ url, method, headers: finalHeaders, body, responseType, timeout: effectiveTimeout });
     }
 
-    // 2. 在 Chrome / Edge 扩展环境下，优先通过 Service Worker 发送（利用 host_permissions 免除 CORS OPTIONS 预检与浏览器 Cookie 污染）
+    // 2. Chrome / Edge 扩展环境
     if (this._isExtensionEnv()) {
+      // 超大二进制(>15MB)在扩展页直接流式 fetch（拥有 <all_urls> 权限），彻底规避 Chrome 64 MiB IPC 上限与 4x 内存膨胀
+      const isLargeBinaryUpload = (body instanceof Blob && body.size > 15 * 1024 * 1024) ||
+                                  (body instanceof ArrayBuffer && body.byteLength > 15 * 1024 * 1024) ||
+                                  (ArrayBuffer.isView(body) && body.byteLength > 15 * 1024 * 1024);
+      if (isLargeBinaryUpload && typeof fetch === 'function') {
+        try {
+          return await this._requestFetch({ url, method, headers: finalHeaders, body, responseType, timeout: effectiveTimeout });
+        } catch (_) {}
+      }
+
       try {
         return await this._requestExtension({ url, method, headers: finalHeaders, body, responseType, timeout: effectiveTimeout });
       } catch (extErr) {
-        // 仅当扩展底层消息通道发生故障（如 Service Worker 未启动）时才静默降级到标准 fetch
-        // 若为目标 WebDAV 服务器网络连接失败（如 Failed to fetch / 离线 / 401 / 404 等），直接抛出给业务层处理
         if (extErr && extErr.isChannelError) {
           return this._requestFetch({ url, method, headers: finalHeaders, body, responseType, timeout: effectiveTimeout });
         }
@@ -156,37 +185,39 @@ export class WebDAVClient {
       }
     }
 
-    // 3. 降级使用浏览器标准 fetch（纯 Web 端 / PWA 端）
+    // 3. 浏览器标准 fetch（纯 Web / PWA / Node）
     return this._requestFetch({ url, method, headers: finalHeaders, body, responseType, timeout: effectiveTimeout });
   }
 
-  // Chrome 扩展 Service Worker 代理通道（绕过浏览器预检 OPTIONS 与 Cookie 认证干扰）
+  _bytesToBase64(bytes) {
+    let bin = '';
+    const CHUNK = 32768;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(bin);
+  }
+
+  // Chrome 扩展 Service Worker 代理通道
   async _requestExtension({ url, method, headers, body, responseType, timeout = null }) {
     let bodyBase64 = null;
     if (body !== null && method !== 'GET' && method !== 'HEAD') {
       if (body instanceof Blob) {
         bodyBase64 = await this._blobToBase64(body);
       } else if (typeof body === 'string') {
-        const utf8Bytes = new TextEncoder().encode(body);
-        let bin = '';
-        const CHUNK = 32768;
-        for (let i = 0; i < utf8Bytes.length; i += CHUNK) {
-          bin += String.fromCharCode.apply(null, utf8Bytes.subarray(i, i + CHUNK));
-        }
-        bodyBase64 = btoa(bin);
-      } else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
-        const bytes = new Uint8Array(body.buffer || body);
-        let bin = '';
-        const CHUNK = 32768;
-        for (let i = 0; i < bytes.length; i += CHUNK) {
-          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
-        }
-        bodyBase64 = btoa(bin);
+        bodyBase64 = this._bytesToBase64(new TextEncoder().encode(body));
+      } else if (ArrayBuffer.isView(body)) {
+        bodyBase64 = this._bytesToBase64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+      } else if (body instanceof ArrayBuffer) {
+        bodyBase64 = this._bytesToBase64(new Uint8Array(body));
       }
     }
 
     return new Promise((resolve, reject) => {
+      let settled = false;
       const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
         const timeoutErr = new Error(`WebDAV request timeout (${timeout || this.timeout}ms) for ${method} ${url}`);
         timeoutErr.isChannelError = false;
         reject(timeoutErr);
@@ -201,16 +232,16 @@ export class WebDAVClient {
           bodyBase64,
           responseType
         }, (res) => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timer);
           if (chrome.runtime.lastError) {
-            // 扩展底层消息通道异常（例如 Service Worker 尚未就绪）
             const channelErr = new Error(chrome.runtime.lastError.message || 'Extension messaging channel error');
             channelErr.isChannelError = true;
             reject(channelErr);
             return;
           }
           if (!res || !res.success) {
-            // Service Worker 代理通道正常响应，但远端 WebDAV 服务器连接或请求报错（如断网、401、404、Failed to fetch）
             const reqError = new Error(res ? res.error : 'WebDAV network request failed');
             reqError.isChannelError = false;
             reject(reqError);
@@ -218,9 +249,14 @@ export class WebDAVClient {
           }
 
           let resultData = res.data;
-          if ((responseType === 'blob' || responseType === 'arraybuffer') && res.dataBase64) {
-            const blob = this._base64ToBlob(res.dataBase64);
-            resultData = (responseType === 'blob') ? blob : blob.arrayBuffer();
+          if (res.ok && (responseType === 'blob' || responseType === 'arraybuffer') && res.dataBase64) {
+            const bytes = this._base64ToUint8Array(res.dataBase64);
+            if (responseType === 'blob') {
+              const mime = getHeaderCaseInsensitive(res.headers, 'content-type') || 'application/octet-stream';
+              resultData = new Blob([bytes], { type: mime });
+            } else {
+              resultData = bytes.buffer;
+            }
           }
 
           resolve({
@@ -232,6 +268,8 @@ export class WebDAVClient {
           });
         });
       } catch (err) {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         err.isChannelError = true;
         reject(err);
@@ -251,7 +289,7 @@ export class WebDAVClient {
       const fetchOptions = {
         method,
         headers,
-        credentials: 'omit', // 绝不发送浏览器已有 Cookie，防止触发 WebDAV 服务端的 CSRF 401 拒绝
+        credentials: 'omit',
         signal: controller ? controller.signal : undefined
       };
 
@@ -261,7 +299,7 @@ export class WebDAVClient {
 
       let res = await activeFetch(url, fetchOptions);
 
-      // 若使用 HTTP 遇到 401，且目标服务器可能为强制 HTTPS 跳转（浏览器重定向会根据规范丢弃 Authorization 头）
+      // HTTP -> HTTPS 401 自动升级重试
       if (res.status === 401 && url.startsWith('http://')) {
         const httpsUrl = 'https://' + url.slice(7);
         try {
@@ -275,17 +313,23 @@ export class WebDAVClient {
         } catch (_) {}
       }
 
-      if (timer) clearTimeout(timer);
-
-      let data;
-      if (responseType === 'json') {
-        data = await res.json();
-      } else if (responseType === 'blob') {
-        data = await res.blob();
-      } else if (responseType === 'arraybuffer') {
-        data = await res.arrayBuffer();
+      // 仅在 2xx/207 成功响应时按目标类型解析，防止 404/401/500 HTML 触发 res.json() SyntaxError
+      let data = null;
+      const isSuccess = res.ok || res.status === 207;
+      if (isSuccess) {
+        if (responseType === 'json') {
+          const txt = await res.text();
+          data = txt ? JSON.parse(txt) : null;
+        } else if (responseType === 'blob') {
+          data = await res.blob();
+        } else if (responseType === 'arraybuffer') {
+          data = await res.arrayBuffer();
+        } else {
+          data = await res.text();
+        }
       } else {
-        data = await res.text();
+        // 消费并丢弃错误响应体以复用连接
+        try { await res.text(); } catch (_) {}
       }
 
       return {
@@ -296,15 +340,17 @@ export class WebDAVClient {
         ok: res.ok
       };
     } catch (err) {
-      if (timer) clearTimeout(timer);
-      if (err.name === 'AbortError') {
+      if (err && err.name === 'AbortError') {
         throw new Error(`WebDAV request timeout (${effectiveTimeout}ms) for ${method} ${url}`);
       }
       throw err;
+    } finally {
+      // 超时计时器持续覆盖到响应体完全读取完毕，防止大文件下载半途假死永不释放锁
+      if (timer) clearTimeout(timer);
     }
   }
 
-  // 高性能低内存 Blob -> Base64 转换 (避免百万级 JS 字符串拼接导致 iOS WebKit OOM)
+  // 高性能低内存 Blob -> Base64 转换
   async _blobToBase64(blob) {
     if (typeof FileReader !== 'undefined') {
       return new Promise((resolve, reject) => {
@@ -323,26 +369,22 @@ export class WebDAVClient {
       });
     }
 
-    // Node.js 或 Worker 降级环境：32KB 分块处理，避免调用栈溢出或内存暴涨
     const arrayBuf = await blob.arrayBuffer();
-    const bytes = new Uint8Array(arrayBuf);
-    const CHUNK_SIZE = 32768;
-    let binary = '';
-    for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
-      const chunk = bytes.subarray(i, i + CHUNK_SIZE);
-      binary += String.fromCharCode.apply(null, chunk);
-    }
-    return btoa(binary);
+    return this._bytesToBase64(new Uint8Array(arrayBuf));
   }
 
-  // 高性能低内存 Base64 -> Blob 转换 (直接使用 Uint8Array，严禁使用 new Array(len))
-  _base64ToBlob(base64Str, mimeType = 'application/octet-stream') {
+  _base64ToUint8Array(base64Str) {
     const binary = atob(base64Str);
     const len = binary.length;
     const bytes = new Uint8Array(len);
     for (let i = 0; i < len; i++) {
       bytes[i] = binary.charCodeAt(i);
     }
+    return bytes;
+  }
+
+  _base64ToBlob(base64Str, mimeType = 'application/octet-stream') {
+    const bytes = this._base64ToUint8Array(base64Str);
     return new Blob([bytes], { type: mimeType });
   }
 
@@ -353,11 +395,18 @@ export class WebDAVClient {
     let payloadData = body;
     let dataType = undefined;
 
-    // 如果是 Blob，转为 Base64 供 Capacitor 传输并声明 dataType 为 file
     if (body instanceof Blob) {
       payloadData = await this._blobToBase64(body);
       dataType = 'file';
       headers['Content-Type'] = headers['Content-Type'] || body.type || 'application/octet-stream';
+    } else if (ArrayBuffer.isView(body)) {
+      payloadData = this._bytesToBase64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+      dataType = 'file';
+      headers['Content-Type'] = headers['Content-Type'] || 'application/octet-stream';
+    } else if (body instanceof ArrayBuffer) {
+      payloadData = this._bytesToBase64(new Uint8Array(body));
+      dataType = 'file';
+      headers['Content-Type'] = headers['Content-Type'] || 'application/octet-stream';
     }
 
     const options = {
@@ -378,29 +427,26 @@ export class WebDAVClient {
     try {
       res = await CapHttp.request(options);
     } finally {
-      // 显式清理大数据引用，协助 iOS 垃圾回收
       payloadData = null;
       options.data = null;
     }
-    let resultData = res.data;
 
-    if (responseType === 'json' && typeof resultData === 'string') {
-      try {
-        resultData = JSON.parse(resultData);
-      } catch (e) {}
-    } else if (responseType === 'blob' && (resultData instanceof ArrayBuffer || typeof resultData === 'string')) {
-      if (typeof resultData === 'string') {
-        resultData = this._base64ToBlob(resultData, res.headers?.['content-type'] || 'application/octet-stream');
-      } else {
-        resultData = new Blob([resultData]);
+    const ok = res.status >= 200 && res.status < 300;
+    let resultData = ok || res.status === 207 ? res.data : null;
+
+    if (ok) {
+      if (responseType === 'json' && typeof resultData === 'string') {
+        try { resultData = JSON.parse(resultData); } catch (e) { resultData = null; }
+      } else if (responseType === 'blob' && (resultData instanceof ArrayBuffer || typeof resultData === 'string')) {
+        const mime = getHeaderCaseInsensitive(res.headers, 'content-type') || 'application/octet-stream';
+        if (typeof resultData === 'string') {
+          resultData = this._base64ToBlob(resultData, mime);
+        } else {
+          resultData = new Blob([resultData], { type: mime });
+        }
+      } else if (responseType === 'arraybuffer' && typeof resultData === 'string') {
+        resultData = this._base64ToUint8Array(resultData).buffer;
       }
-    } else if (responseType === 'arraybuffer' && typeof resultData === 'string') {
-      const binary = atob(resultData);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-      resultData = bytes.buffer;
     }
 
     return {
@@ -408,7 +454,7 @@ export class WebDAVClient {
       statusText: String(res.status),
       headers: res.headers || {},
       data: resultData,
-      ok: res.status >= 200 && res.status < 300
+      ok
     };
   }
 
@@ -422,7 +468,8 @@ export class WebDAVClient {
         headers: {
           'Depth': '0',
           'Content-Type': 'application/xml; charset=utf-8'
-        }
+        },
+        body: '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>'
       });
       return res.status === 207 || (res.status >= 200 && res.status < 300);
     } catch (e) {
@@ -437,57 +484,73 @@ export class WebDAVClient {
       url: url.endsWith('/') ? url : url + '/',
       method: 'MKCOL'
     });
-    // 201 Created 或 405 Method Not Allowed (已存在) 均视为正常
     if (res.status === 201 || res.status === 405) {
       return true;
     }
     throw new Error(this._formatHttpError('MKCOL', relativePath, res.status, res.statusText));
   }
 
-  // 递归逐级创建远端目录 (例如 /EdgeReader/records/subdir)
+  // 递归逐级创建远端目录（带目录缓存，命中后 0 次网络请求！）
   async ensureDir(relativePath = '') {
-    let clean = relativePath.trim().replace(/\\/g, '/');
+    let clean = (relativePath || '').trim().replace(/\\/g, '/');
     if (!clean.startsWith('/')) clean = '/' + clean;
     clean = clean.replace(/\/+$/, '');
 
-    const fullPath = this.remotePath + (clean === '/' ? '' : clean);
-    const parts = fullPath.split('/').filter(Boolean);
+    const base = this.remotePath === '/' ? '' : this.remotePath;
+    const fullPath = base + (clean === '/' ? '' : clean);
+    if (!fullPath || this._ensuredDirs.has(fullPath)) {
+      return true;
+    }
 
+    const parts = fullPath.split('/').filter(Boolean);
     let current = '';
     for (const part of parts) {
       current += '/' + part;
-      // 检查该级目录是否存在
+      if (this._ensuredDirs.has(current)) continue;
+
       const dirUrl = `${this.endpoint}${current.split('/').map(encodeURIComponent).join('/')}/`;
+      let existsOk = false;
       try {
         const checkRes = await this.request({
           url: dirUrl,
           method: 'PROPFIND',
-          headers: { 'Depth': '0' }
+          headers: {
+            'Depth': '0',
+            'Content-Type': 'application/xml; charset=utf-8'
+          },
+          body: '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>'
         });
+        if (checkRes.status === 401 || checkRes.status === 403) {
+          throw new Error(this._formatHttpError('PROPFIND', current, checkRes.status, checkRes.statusText));
+        }
         if (checkRes.status === 207 || (checkRes.status >= 200 && checkRes.status < 300)) {
-          continue; // 已存在
+          existsOk = true;
+          this._ensuredDirs.add(current);
+          continue;
         }
       } catch (e) {
-        // 请求失败，尝试创建
+        if (e && e.message && (e.message.includes('401') || e.message.includes('403'))) throw e;
       }
 
-      // 执行 MKCOL
-      try {
+      if (!existsOk) {
         const mkRes = await this.request({
           url: dirUrl,
           method: 'MKCOL'
         });
-        if (mkRes.status !== 201 && mkRes.status !== 405) {
+        if (mkRes.status === 401 || mkRes.status === 403) {
+          throw new Error(this._formatHttpError('MKCOL', current, mkRes.status, mkRes.statusText));
+        }
+        if (mkRes.status === 201 || mkRes.status === 405 || mkRes.status === 200) {
+          this._ensuredDirs.add(current);
+        } else {
           console.log(`[WebDAV] MKCOL on ${dirUrl} returned ${mkRes.status}`);
         }
-      } catch (err) {
-        console.log(`[WebDAV] Failed to create folder ${dirUrl}:`, err);
       }
     }
     return true;
   }
 
-  // 列举目录内容 (PROPFIND Depth: 1)
+  // 列举目录内容 (PROPFIND Depth: 1，精简属性集减少 5x–10x XML 体积)
   async listDir(relativePath = '') {
     const url = this.buildUrl(relativePath);
     const targetUrl = url.endsWith('/') ? url : url + '/';
@@ -499,11 +562,15 @@ export class WebDAVClient {
         'Depth': '1',
         'Content-Type': 'application/xml; charset=utf-8'
       },
+      body: MINIMAL_PROPFIND_BODY,
       responseType: 'text'
     });
 
+    if (res.status === 404) {
+      return [];
+    }
     if (res.status !== 207 && !(res.status >= 200 && res.status < 300)) {
-      throw new Error(`PROPFIND failed with status ${res.status}`);
+      throw new Error(this._formatHttpError('PROPFIND', relativePath, res.status, res.statusText));
     }
 
     return this._parsePropfindXml(res.data, targetUrl);
@@ -514,39 +581,37 @@ export class WebDAVClient {
     if (!xmlText) return [];
     const items = [];
 
-    // 采用通用正则表达式提取 response 节点，兼容浏览器与无 DOMParser 的测试环境
-    const responseRegex = /<(?:\w+:)?response[^>]*>([\s\S]*?)<\/(?:\w+:)?response>/gi;
-    let match;
+    const responseRegex = /<(?:[\w.-]+:)?response\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?response>/gi;
+    const normalizedReqRaw = requestUrl.replace(/^https?:\/\/[^\/]+/, '').replace(/\/+$/, '');
+    let normalizedReqDecoded = normalizedReqRaw;
+    try { normalizedReqDecoded = decodeURIComponent(normalizedReqRaw); } catch (_) {}
 
+    let match;
     while ((match = responseRegex.exec(xmlText)) !== null) {
       const respContent = match[1];
 
-      // href
-      const hrefMatch = /<(?:\w+:)?href[^>]*>([\s\S]*?)<\/(?:\w+:)?href>/i.exec(respContent);
-      let href = hrefMatch ? hrefMatch[1].trim() : '';
+      const hrefMatch = /<(?:[\w.-]+:)?href\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?href>/i.exec(respContent);
+      const href = hrefMatch ? decodeXmlEntities(hrefMatch[1].trim()) : '';
 
-      // displayName
-      const nameMatch = /<(?:\w+:)?displayname[^>]*>([\s\S]*?)<\/(?:\w+:)?displayname>/i.exec(respContent);
-      let displayName = nameMatch ? nameMatch[1].trim() : '';
+      const nameMatch = /<(?:[\w.-]+:)?displayname\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?displayname>/i.exec(respContent);
+      let displayName = nameMatch ? decodeXmlEntities(nameMatch[1].trim()) : '';
 
-      // isCollection (目录)
-      const isCollection = /<(?:\w+:)?collection\s*\/?>(?:<\/(?:\w+:)?collection>)?/i.test(respContent);
+      // 兼容带属性的 <collection xmlns="DAV:"/>
+      const isCollection = /<(?:[\w.-]+:)?collection\b[^>]*\/?>(?:<\/(?:[\w.-]+:)?collection>)?/i.test(respContent);
 
-      // getcontentlength
-      const lenMatch = /<(?:\w+:)?getcontentlength[^>]*>([\s\S]*?)<\/(?:\w+:)?getcontentlength>/i.exec(respContent);
+      const lenMatch = /<(?:[\w.-]+:)?getcontentlength\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?getcontentlength>/i.exec(respContent);
       const size = lenMatch ? parseInt(lenMatch[1].trim(), 10) || 0 : 0;
 
-      // getlastmodified
-      const modMatch = /<(?:\w+:)?getlastmodified[^>]*>([\s\S]*?)<\/(?:\w+:)?getlastmodified>/i.exec(respContent);
+      const modMatch = /<(?:[\w.-]+:)?getlastmodified\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?getlastmodified>/i.exec(respContent);
       const lastModified = modMatch ? new Date(modMatch[1].trim()).getTime() || 0 : 0;
 
-      // etag
-      const etagMatch = /<(?:\w+:)?getetag[^>]*>([\s\S]*?)<\/(?:\w+:)?getetag>/i.exec(respContent);
-      const etag = etagMatch ? etagMatch[1].trim().replace(/^"|"$/g, '') : '';
+      const etagMatch = /<(?:[\w.-]+:)?getetag\b[^>]*>([\s\S]*?)<\/(?:[\w.-]+:)?getetag>/i.exec(respContent);
+      const rawEtag = etagMatch ? decodeXmlEntities(etagMatch[1].trim()) : '';
+      const etag = rawEtag.replace(/^W\//i, '').replace(/^"|"$/g, '');
 
-      // 解码 URL 路径并提取文件名
+      let decodedHref = href;
       try {
-        const decodedHref = decodeURIComponent(href);
+        decodedHref = decodeURIComponent(href);
         const cleanHref = decodedHref.replace(/\/+$/, '');
         const filename = cleanHref.substring(cleanHref.lastIndexOf('/') + 1);
         if (!displayName) displayName = filename;
@@ -554,10 +619,10 @@ export class WebDAVClient {
         if (!displayName) displayName = href;
       }
 
-      // 过滤掉当前查询的根目录自身
-      const normalizedReq = requestUrl.replace(/^https?:\/\/[^\/]+/, '').replace(/\/+$/, '');
       const normalizedHref = href.replace(/^https?:\/\/[^\/]+/, '').replace(/\/+$/, '');
-      if (decodeURIComponent(normalizedHref) === decodeURIComponent(normalizedReq)) {
+      let normalizedHrefDecoded = normalizedHref;
+      try { normalizedHrefDecoded = decodeURIComponent(normalizedHref); } catch (_) {}
+      if (normalizedHrefDecoded === normalizedReqDecoded) {
         continue;
       }
 
@@ -574,13 +639,16 @@ export class WebDAVClient {
     return items;
   }
 
-  // 上传文件 (PUT)
+  // 上传文件 (PUT，带目录缓存与乐观直传，减少 2–4 次多余 PROPFIND)
   async putFile(relativePath, data, contentType = 'application/octet-stream', options = {}) {
-    // 自动确保父级目录存在
     const cleanRel = relativePath.trim().replace(/\\/g, '/').replace(/^\/+/, '');
     const lastSlash = cleanRel.lastIndexOf('/');
-    if (lastSlash > 0) {
-      const parentDir = cleanRel.substring(0, lastSlash);
+    const parentDir = lastSlash > 0 ? cleanRel.substring(0, lastSlash) : '';
+    const base = this.remotePath === '/' ? '' : this.remotePath;
+    const fullParentDir = base + (parentDir ? '/' + parentDir : '');
+
+    // 若父目录尚未确认存在且非跳过模式，先确保一次（后续同目录 PUT 将 0 开销命中缓存）
+    if (parentDir && !this._ensuredDirs.has(fullParentDir)) {
       await this.ensureDir(parentDir);
     }
 
@@ -591,18 +659,22 @@ export class WebDAVClient {
     };
 
     let bodyData = data;
-    if (typeof data === 'object' && !(data instanceof Blob) && !(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data)) {
-      bodyData = JSON.stringify(data, null, 2);
+    if (data !== null && typeof data === 'object' && !(data instanceof Blob) && !(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data)) {
+      bodyData = JSON.stringify(data);
       headers['Content-Type'] = 'application/json; charset=utf-8';
     }
 
-    // 自适应超时：对于超过 10MB 的大文件（如 70MB~100MB+），自动延长超时到 300 秒 (5分钟)
     let timeout = options.timeout;
-    if (!timeout && data instanceof Blob && data.size > 10 * 1024 * 1024) {
+    const byteSize = (data instanceof Blob)
+      ? data.size
+      : (data instanceof ArrayBuffer || ArrayBuffer.isView(data))
+        ? data.byteLength
+        : 0;
+    if (!timeout && byteSize > 10 * 1024 * 1024) {
       timeout = 300000;
     }
 
-    const res = await this.request({
+    let res = await this.request({
       url,
       method: 'PUT',
       headers,
@@ -610,6 +682,20 @@ export class WebDAVClient {
       responseType: 'text',
       timeout
     });
+
+    // 若缓存的父目录被远端手动删除，收到 404/409 后自动失效缓存并重建目录重试一次
+    if ((res.status === 404 || res.status === 409) && parentDir) {
+      this._ensuredDirs.delete(fullParentDir);
+      await this.ensureDir(parentDir);
+      res = await this.request({
+        url,
+        method: 'PUT',
+        headers,
+        body: bodyData,
+        responseType: 'text',
+        timeout
+      });
+    }
 
     if (res.status === 200 || res.status === 201 || res.status === 204) {
       return true;
@@ -622,7 +708,7 @@ export class WebDAVClient {
     const url = this.buildUrl(relativePath);
     let timeout = options.timeout;
     if (!timeout && (responseType === 'blob' || responseType === 'arraybuffer')) {
-      timeout = 300000; // 二进制拉取默认放宽超时到 5 分钟
+      timeout = 300000;
     }
 
     const res = await this.request({
@@ -648,7 +734,6 @@ export class WebDAVClient {
       url,
       method: 'DELETE'
     });
-    // 200, 204 或 404（本就不存在）均视为删除成功
     return res.status === 200 || res.status === 204 || res.status === 404;
   }
 
@@ -659,8 +744,6 @@ export class WebDAVClient {
     }
 
     const startTime = Date.now();
-
-    // 1. 优先测试配置的远程目录，若失败再探测根域名（避免直接打 / 根路径遇到 401 假报警）
     const targetUrl = this.buildUrl('');
     let rootRes;
     try {
@@ -685,24 +768,25 @@ export class WebDAVClient {
       throw new Error(this._formatHttpError('PROPFIND', this.remotePath, rootRes.status, rootRes.statusText));
     }
 
-    // 2. 测试远端应用根目录创建与读写
     await this.ensureDir('');
 
     const testFile = `_ping_${Date.now()}.tmp`;
     const testPayload = JSON.stringify({ ping: 'ok', timestamp: Date.now() });
+    let wroteTestFile = false;
 
     try {
-      // 写入测试文件
       await this.putFile(testFile, testPayload, 'application/json');
-      // 读取测试文件校验内容
+      wroteTestFile = true;
       const readBack = await this.getFile(testFile, 'text');
       if (!readBack || !readBack.includes('ping')) {
         throw new Error('写入的文件读取校验不一致');
       }
-      // 清理测试文件
-      await this.deleteFile(testFile);
     } catch (rwErr) {
       throw new Error(`WebDAV 读写权限受限: ${rwErr.message || rwErr}`);
+    } finally {
+      if (wroteTestFile) {
+        try { await this.deleteFile(testFile); } catch (_) {}
+      }
     }
 
     const duration = Date.now() - startTime;

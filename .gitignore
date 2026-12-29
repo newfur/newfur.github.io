@@ -13,6 +13,7 @@ scratch/*
 !scratch/test_chapter_navigation_fixes.js
 !scratch/test_lockscreen_progress_fixes.js
 !scratch/test_webdav_sync.js
+!scratch/test_audit_fixes.js
 www/
 ios/build/
 ios/build_sim/

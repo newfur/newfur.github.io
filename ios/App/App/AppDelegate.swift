@@ -5,46 +5,67 @@ import MediaPlayer
 import CallKit
 import WebKit
 
-// Unified App Logger for deep tracing
+// Unified App Logger for deep tracing (thread-safe: DateFormatter & FileHandle confined to logQueue)
 private let logQueue = DispatchQueue(label: "com.edgereader.applog", qos: .utility)
 private let logDateFormatter: DateFormatter = {
     let df = DateFormatter()
     df.dateFormat = "HH:mm:ss.SSS"
     return df
 }()
+private var cachedLogFileHandle: FileHandle?
+private var cachedLogFileSize: UInt64 = 0
 
 func writeAppLog(_ tag: String, _ message: String) {
-    let timeStr = logDateFormatter.string(from: Date())
-    let line = "[\(timeStr)] [\(tag)] \(message)\n"
-    print(line, terminator: "")
-
+    let now = Date()
     logQueue.async {
+        let timeStr = logDateFormatter.string(from: now)
+        let line = "[\(timeStr)] [\(tag)] \(message)\n"
+        print(line, terminator: "")
+
         guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         let logFile = docs.appendingPathComponent("debug_execution.log")
         guard let data = line.data(using: .utf8) else { return }
 
-        if FileManager.default.fileExists(atPath: logFile.path) {
-            // Cap log file size to 2MB to prevent unbounded disk growth
-            if let attrs = try? FileManager.default.attributesOfItem(atPath: logFile.path),
-               let size = attrs[.size] as? UInt64, size > 2 * 1024 * 1024 {
-                try? FileManager.default.removeItem(at: logFile)
+        if cachedLogFileSize > 2 * 1024 * 1024 {
+            if #available(iOS 13.4, *) {
+                try? cachedLogFileHandle?.close()
+            } else {
+                cachedLogFileHandle?.closeFile()
+            }
+            cachedLogFileHandle = nil
+            cachedLogFileSize = 0
+            try? FileManager.default.removeItem(at: logFile)
+        }
+
+        if cachedLogFileHandle == nil {
+            if !FileManager.default.fileExists(atPath: logFile.path) {
+                FileManager.default.createFile(atPath: logFile.path, contents: nil, attributes: nil)
+                cachedLogFileSize = 0
+            } else if let attrs = try? FileManager.default.attributesOfItem(atPath: logFile.path),
+                      let size = attrs[.size] as? UInt64 {
+                if size > 2 * 1024 * 1024 {
+                    try? FileManager.default.removeItem(at: logFile)
+                    FileManager.default.createFile(atPath: logFile.path, contents: nil, attributes: nil)
+                    cachedLogFileSize = 0
+                } else {
+                    cachedLogFileSize = size
+                }
+            }
+            cachedLogFileHandle = try? FileHandle(forWritingTo: logFile)
+            if #available(iOS 13.4, *) {
+                _ = try? cachedLogFileHandle?.seekToEnd()
+            } else {
+                cachedLogFileHandle?.seekToEndOfFile()
             }
         }
 
-        if FileManager.default.fileExists(atPath: logFile.path) {
-            if let handle = try? FileHandle(forWritingTo: logFile) {
-                if #available(iOS 13.4, *) {
-                    try? handle.seekToEnd()
-                    try? handle.write(contentsOf: data)
-                    try? handle.close()
-                } else {
-                    handle.seekToEndOfFile()
-                    handle.write(data)
-                    handle.closeFile()
-                }
+        if let handle = cachedLogFileHandle {
+            if #available(iOS 13.4, *) {
+                try? handle.write(contentsOf: data)
+            } else {
+                handle.write(data)
             }
-        } else {
-            try? data.write(to: logFile, options: .atomic)
+            cachedLogFileSize += UInt64(data.count)
         }
     }
 }
@@ -115,12 +136,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+        #if DEBUG
         if url.scheme == "edgereader", url.host == "eval" {
             if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
                let queryItem = components.queryItems?.first(where: { $0.name == "cmd" }),
                let cmd = queryItem.value {
                 DispatchQueue.main.async {
-                    let rootVC = self.window?.rootViewController ?? app.windows.first?.rootViewController
+                    let rootVC = self.window?.rootViewController ?? app.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?.rootViewController
                     if let bridgeVC = rootVC as? CAPBridgeViewController {
                         bridgeVC.bridge?.webView?.evaluateJavaScript(cmd, completionHandler: nil)
                     }
@@ -128,6 +150,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             }
             return true
         }
+        #endif
         return ApplicationDelegateProxy.shared.application(app, open: url, options: options)
     }
 
@@ -135,6 +158,49 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         return ApplicationDelegateProxy.shared.application(application, continue: userActivity, restorationHandler: restorationHandler)
     }
 
+    // MARK: UISceneSession Lifecycle
+    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)
+        config.delegateClass = SceneDelegate.self
+        return config
+    }
+
+}
+
+class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+
+    var window: UIWindow?
+
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        guard let _ = (scene as? UIWindowScene) else { return }
+
+        if let url = connectionOptions.urlContexts.first?.url {
+            handleCustomURL(url)
+        }
+    }
+
+    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        if let url = URLContexts.first?.url {
+            handleCustomURL(url)
+        }
+    }
+
+    private func handleCustomURL(_ url: URL) {
+        #if DEBUG
+        if url.scheme == "edgereader", url.host == "eval" {
+            if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let queryItem = components.queryItems?.first(where: { $0.name == "cmd" }),
+               let cmd = queryItem.value {
+                DispatchQueue.main.async {
+                    let rootVC = self.window?.rootViewController ?? UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?.rootViewController
+                    if let bridgeVC = rootVC as? CAPBridgeViewController {
+                        bridgeVC.bridge?.webView?.evaluateJavaScript(cmd, completionHandler: nil)
+                    }
+                }
+            }
+        }
+        #endif
+    }
 }
 
 class ViewController: CAPBridgeViewController {
@@ -165,9 +231,10 @@ class ViewController: CAPBridgeViewController {
         super.capacitorDidLoad()
         bridge?.registerPluginInstance(NativeTTS())
 
+        #if DEBUG
         cmdTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            guard let self = self,
+                  let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
             let cmdFile = docs.appendingPathComponent("cmd.js")
             if FileManager.default.fileExists(atPath: cmdFile.path) {
                 if let code = try? String(contentsOf: cmdFile, encoding: .utf8) {
@@ -187,6 +254,12 @@ class ViewController: CAPBridgeViewController {
                 }
             }
         }
+        #endif
+    }
+
+    deinit {
+        cmdTimer?.invalidate()
+        cmdTimer = nil
     }
 }
 
@@ -798,22 +871,25 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
         self.activeTasks[connectionId] = webSocketTask
         self.taskLock.unlock()
 
+        let fileOnly = call.getBool("fileOnly") ?? false
+        let reqQueue = DispatchQueue(label: "com.edgereader.tts.req.\(connectionId)", qos: .userInitiated)
         var audioData = Data()
+        audioData.reserveCapacity(65536)
         var isCompleted = false
 
         var timeoutWorkItem: DispatchWorkItem?
         timeoutWorkItem = DispatchWorkItem { [weak self, weak webSocketTask] in
-            guard !isCompleted else { return }
-            print("[NativeTTS] Task \(connectionId) timed out after 10s")
-            webSocketTask?.cancel(with: .goingAway, reason: nil)
-            if let self = self {
-                self.taskLock.lock()
-                self.timeoutWorkItems.removeValue(forKey: connectionId)
-                self.activeTasks.removeValue(forKey: connectionId)
-                self.taskLock.unlock()
-            }
-            if !isCompleted {
+            reqQueue.async {
+                guard !isCompleted else { return }
                 isCompleted = true
+                print("[NativeTTS] Task \(connectionId) timed out after 10s")
+                webSocketTask?.cancel(with: .goingAway, reason: nil)
+                if let self = self {
+                    self.taskLock.lock()
+                    self.timeoutWorkItems.removeValue(forKey: connectionId)
+                    self.activeTasks.removeValue(forKey: connectionId)
+                    self.taskLock.unlock()
+                }
                 call.reject("Edge TTS request timed out in native (10s)")
             }
         }
@@ -825,74 +901,89 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
         }
 
         func finishWithSuccess() {
-            guard !isCompleted else { return }
-            isCompleted = true
-            timeoutWorkItem?.cancel()
-            timeoutWorkItem = nil
-            self.taskLock.lock()
-            self.timeoutWorkItems.removeValue(forKey: connectionId)
-            self.activeTasks.removeValue(forKey: connectionId)
-            self.taskLock.unlock()
-            webSocketTask.cancel(with: .normalClosure, reason: nil)
-            if !audioData.isEmpty {
-                // Write audio data to a temporary file instead of Base64 encoding
-                // Return audioBase64 for reliable, zero-latency in-memory Blob URL playback in WebKit
-                let base64 = audioData.base64EncodedString()
-                let tmpDir = FileManager.default.temporaryDirectory
-                let fileName = "tts_\(connectionId).mp3"
-                let fileURL = tmpDir.appendingPathComponent(fileName)
-                do {
-                    try audioData.write(to: fileURL)
-                    call.resolve(["audioBase64": base64, "filePath": fileURL.path])
-                } catch {
-                    call.resolve(["audioBase64": base64])
+            reqQueue.async {
+                guard !isCompleted else { return }
+                isCompleted = true
+                timeoutWorkItem?.cancel()
+                timeoutWorkItem = nil
+                self.taskLock.lock()
+                self.timeoutWorkItems.removeValue(forKey: connectionId)
+                self.activeTasks.removeValue(forKey: connectionId)
+                self.taskLock.unlock()
+                webSocketTask.cancel(with: .normalClosure, reason: nil)
+                if !audioData.isEmpty {
+                    let tmpDir = FileManager.default.temporaryDirectory
+                    let fileName = "tts_\(connectionId).mp3"
+                    let fileURL = tmpDir.appendingPathComponent(fileName)
+                    if fileOnly {
+                        do {
+                            try audioData.write(to: fileURL)
+                            call.resolve(["filePath": fileURL.path])
+                        } catch {
+                            let base64 = audioData.base64EncodedString()
+                            call.resolve(["audioBase64": base64])
+                        }
+                    } else {
+                        let base64 = audioData.base64EncodedString()
+                        do {
+                            try audioData.write(to: fileURL)
+                            call.resolve(["audioBase64": base64, "filePath": fileURL.path])
+                        } catch {
+                            call.resolve(["audioBase64": base64])
+                        }
+                    }
+                } else {
+                    call.reject("No audio data received from Edge TTS")
                 }
-            } else {
-                call.reject("No audio data received from Edge TTS")
             }
         }
 
         func finishWithError(_ errorMsg: String) {
-            guard !isCompleted else { return }
-            isCompleted = true
-            timeoutWorkItem?.cancel()
-            timeoutWorkItem = nil
-            self.taskLock.lock()
-            self.timeoutWorkItems.removeValue(forKey: connectionId)
-            self.activeTasks.removeValue(forKey: connectionId)
-            self.taskLock.unlock()
-            webSocketTask.cancel(with: .goingAway, reason: nil)
-            call.reject(errorMsg)
+            reqQueue.async {
+                guard !isCompleted else { return }
+                isCompleted = true
+                timeoutWorkItem?.cancel()
+                timeoutWorkItem = nil
+                self.taskLock.lock()
+                self.timeoutWorkItems.removeValue(forKey: connectionId)
+                self.activeTasks.removeValue(forKey: connectionId)
+                self.taskLock.unlock()
+                webSocketTask.cancel(with: .goingAway, reason: nil)
+                call.reject(errorMsg)
+            }
         }
 
         func receiveNext() {
             webSocketTask.receive { [weak webSocketTask] result in
-                guard !isCompleted else { return }
-                switch result {
-                case .failure(let error):
-                    finishWithError("WebSocket failure: \(error.localizedDescription)")
-                case .success(let message):
-                    switch message {
-                    case .string(let str):
-                        if str.contains("Path:turn.end") {
-                            finishWithSuccess()
-                            return
-                        }
-                    case .data(let data):
-                        if data.count >= 2 {
-                            let headerLength = Int(data[0]) << 8 | Int(data[1])
-                            if 2 + headerLength <= data.count {
-                                let headerData = data.subdata(in: 2..<(2 + headerLength))
-                                if let headerStr = String(data: headerData, encoding: .utf8), headerStr.contains("Path:audio") {
-                                    let chunk = data.subdata(in: (2 + headerLength)..<data.count)
-                                    audioData.append(chunk)
+                reqQueue.async {
+                    guard !isCompleted else { return }
+                    switch result {
+                    case .failure(let error):
+                        finishWithError("WebSocket failure: \(error.localizedDescription)")
+                    case .success(let message):
+                        switch message {
+                        case .string(let str):
+                            if str.contains("Path:turn.end") {
+                                finishWithSuccess()
+                                return
+                            }
+                        case .data(let data):
+                            if data.count >= 2 {
+                                let headerLength = Int(data[0]) << 8 | Int(data[1])
+                                if 2 + headerLength <= data.count {
+                                    let headerSlice = data[2..<(2 + headerLength)]
+                                    if let headerStr = String(data: headerSlice, encoding: .utf8), headerStr.contains("Path:audio") {
+                                        audioData.append(data[(2 + headerLength)...])
+                                    }
                                 }
                             }
+                        @unknown default:
+                            break
                         }
-                    @unknown default:
-                        break
+                        if webSocketTask != nil {
+                            receiveNext()
+                        }
                     }
-                    receiveNext()
                 }
             }
         }
@@ -1283,6 +1374,10 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                 let targetRate = Double(self.currentPlaybackRate > 0 ? self.currentPlaybackRate : 1.0)
                 self.authoritativeNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = targetRate
                 self.authoritativeNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = targetRate
+                if let player = self.activePlayer, player.isPlaying {
+                    let remaining = max(0.5, player.duration - player.currentTime)
+                    self.startSentenceWatchdog(expectedDuration: remaining, sentenceIndex: self.currentPlayingSentenceIndex)
+                }
                 self.syncNowPlaying(isPlaying: true)
 
                 self.notifyListeners("sentenceStarted", data: [
@@ -1347,7 +1442,7 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
             self.isAudioSessionInterrupted = false
 
             // Route B: Direct native resumption with CoreAudio re-creation fallback
-            if let player = self.activePlayer {
+            if var player = self.activePlayer {
                 player.rate = self.currentPlaybackRate
                 player.prepareToPlay()
                 var played = player.play()
@@ -1355,6 +1450,8 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                     let savedTime = player.currentTime
                     writeAppLog("NativeTTS", "resumeNative: play() returned false, re-creating AVAudioPlayer from \(self.activePlayerFilePath) at time \(savedTime)")
                     do {
+                        player.delegate = nil
+                        player.stop()
                         let newPlayer = try AVAudioPlayer(contentsOf: URL(fileURLWithPath: self.activePlayerFilePath))
                         newPlayer.delegate = self
                         newPlayer.enableRate = true
@@ -1364,6 +1461,7 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                         newPlayer.prepareToPlay()
                         played = newPlayer.play()
                         self.activePlayer = newPlayer
+                        player = newPlayer
                         writeAppLog("NativeTTS", "resumeNative: re-instantiated activePlayer.play() returned \(played)")
                     } catch {
                         writeAppLog("NativeTTS", "resumeNative: failed to re-instantiate activePlayer: \(error.localizedDescription)")
@@ -1389,13 +1487,16 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                 prep.rate = self.currentPlaybackRate
                 prep.prepareToPlay()
                 let played = prep.play()
-                self.activePlayerTag = self.preparedPlayerTag
-                self.preparedPlayerTag = 1 - self.activePlayerTag
-                self.currentPlayingSentenceIndex = self.preparedSentenceIndex
-                self.preparedSentenceIndex = -1
-                self.activePlayerFilePath = self.preparedPlayerFilePath
-                self.preparedPlayerFilePath = ""
                 if played {
+                    self.activePlayer?.delegate = nil
+                    self.activePlayer?.stop()
+                    self.activePlayerTag = self.preparedPlayerTag
+                    self.preparedPlayerTag = 1 - self.activePlayerTag
+                    self.preparedPlayer = nil
+                    self.currentPlayingSentenceIndex = self.preparedSentenceIndex
+                    self.preparedSentenceIndex = -1
+                    self.activePlayerFilePath = self.preparedPlayerFilePath
+                    self.preparedPlayerFilePath = ""
                     self.startSentenceWatchdog(expectedDuration: prep.duration, sentenceIndex: self.currentPlayingSentenceIndex)
                     let exactElapsed = min(self.currentChapterProgressBase, max(0, self.currentChapterTotalDuration - 0.5))
                     self.authoritativeNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = exactElapsed
@@ -1404,6 +1505,10 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                     self.authoritativeNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = targetRate
                     self.startNowPlayingGuardian()
                     self.syncNowPlaying(isPlaying: true)
+                    self.notifyListeners("sentenceStarted", data: [
+                        "index": self.currentPlayingSentenceIndex,
+                        "duration": prep.duration
+                    ])
                     call.resolve(["resumed": true, "index": self.currentPlayingSentenceIndex])
                     return
                 }
@@ -1445,9 +1550,12 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             writeAppLog("NativeTTS", "stopNative called from JS")
+            self.pendingResumeWorkItem?.cancel()
+            self.pendingResumeWorkItem = nil
             self.isNativeEngineActive = false
             self.isCurrentlyPlaying = false
             self.wasPlayingBeforeInterruption = false
+            self.wasPlayingBeforeCall = false
             self.isAudioSessionInterrupted = false
             self.currentPlayingSentenceIndex = -1
             self.preparedSentenceIndex = -1
@@ -1465,6 +1573,8 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
             self.playerB?.stop()
             self.playerB = nil
 
+            self.endCallInterruptionBgTask()
+            self.endSentenceGapBgTask()
             self.endInterruptionResumeBgTask()
             self.stopNowPlayingGuardian()
             self.updateRemoteCommandsState(isPlaying: false)
@@ -1494,6 +1604,10 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                 let targetRate = Double(self.currentPlaybackRate)
                 self.authoritativeNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = targetRate
                 self.authoritativeNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = targetRate
+                if let player = self.activePlayer, player.isPlaying {
+                    let remaining = max(0.5, player.duration - player.currentTime)
+                    self.startSentenceWatchdog(expectedDuration: remaining, sentenceIndex: self.currentPlayingSentenceIndex)
+                }
                 self.syncNowPlaying(isPlaying: true)
             }
             call.resolve()
@@ -1512,13 +1626,21 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
     }
 
     @objc func deleteTTSFile(_ call: CAPPluginCall) {
-        if let filePath = call.getString("filePath") {
-            if filePath != self.activePlayerFilePath && filePath != self.preparedPlayerFilePath {
-                let fileURL = URL(fileURLWithPath: filePath)
-                try? FileManager.default.removeItem(at: fileURL)
+        let filePath = call.getString("filePath")
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.resolve()
+                return
             }
+            if let filePath = filePath, !filePath.isEmpty,
+               filePath != self.activePlayerFilePath,
+               filePath != self.preparedPlayerFilePath {
+                DispatchQueue.global(qos: .utility).async {
+                    try? FileManager.default.removeItem(at: URL(fileURLWithPath: filePath))
+                }
+            }
+            call.resolve()
         }
-        call.resolve()
     }
 
     @objc func cleanupTTSFiles(_ call: CAPPluginCall) {
@@ -1564,75 +1686,13 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
         let currentTime = call.getDouble("currentTime")
         let chapterIndex = call.getInt("chapterIndex")
 
-        if !self.isCurrentlyPlaying && isPlaying && (Date().timeIntervalSince1970 - self.lastRemotePauseTime < 0.6) {
-            writeAppLog("NativeTTS", "startForegroundService: dropped stale isPlaying=true within 600ms of remote pause")
-        } else {
-            self.isCurrentlyPlaying = isPlaying
-            if isPlaying {
-                self.activateAudioSession()
-                self.wasPlayingBeforeInterruption = false
-                self.isAudioSessionInterrupted = false
-                self.endInterruptionResumeBgTask()
-                self.startNowPlayingGuardian()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { call.resolve(); return }
+            if !self.isCurrentlyPlaying && isPlaying && (Date().timeIntervalSince1970 - self.lastRemotePauseTime < 0.6) {
+                writeAppLog("NativeTTS", "startForegroundService: dropped stale isPlaying=true within 600ms of remote pause")
             } else {
-                if !self.isAudioSessionInterrupted && !self.wasPlayingBeforeInterruption {
-                    self.wasPlayingBeforeInterruption = false
-                    self.isAudioSessionInterrupted = false
-                }
-                self.stopNowPlayingGuardian()
-                self.deactivateAudioSession()
-            }
-        }
-        self.updateRemoteCommandsState(isPlaying: self.isCurrentlyPlaying)
-
-        let effectivePlaying = self.isCurrentlyPlaying
-        DispatchQueue.main.async {
-            self.updateNowPlaying(title: title, artist: artist, text: text, isPlaying: effectivePlaying, coverBase64: coverBase64, duration: duration, currentTime: currentTime, chapterIndex: chapterIndex, isExplicitSeekOrNewSentence: false)
-        }
-        call.resolve()
-    }
-
-    @objc func updatePlaybackState(_ call: CAPPluginCall) {
-        let isPlaying = call.getBool("isPlaying") ?? false
-        writeAppLog("NativeTTS", "updatePlaybackState called from JS: isPlaying=\(isPlaying)")
-        if !self.isCurrentlyPlaying && isPlaying && (Date().timeIntervalSince1970 - self.lastRemotePauseTime < 0.6) {
-            writeAppLog("NativeTTS", "updatePlaybackState: dropped stale isPlaying=true within 600ms of remote pause")
-        } else {
-            self.isCurrentlyPlaying = isPlaying
-            if isPlaying {
-                self.activateAudioSession()
-                self.wasPlayingBeforeInterruption = false
-                self.isAudioSessionInterrupted = false
-                self.endInterruptionResumeBgTask()
-                self.startNowPlayingGuardian()
-            } else {
-                if !self.isAudioSessionInterrupted && !self.wasPlayingBeforeInterruption {
-                    self.wasPlayingBeforeInterruption = false
-                    self.isAudioSessionInterrupted = false
-                }
-                self.stopNowPlayingGuardian()
-                self.deactivateAudioSession()
-            }
-            self.syncNowPlaying(isPlaying: isPlaying)
-        }
-        call.resolve()
-    }
-
-    @objc func updateMetadata(_ call: CAPPluginCall) {
-        let title = call.getString("title") ?? ""
-        let artist = call.getString("artist") ?? ""
-        let text = call.getString("text")
-        let coverBase64 = call.getString("cover")
-        let duration = call.getDouble("duration")
-        let currentTime = call.getDouble("currentTime")
-        let chapterIndex = call.getInt("chapterIndex")
-        if let callIsPlaying = call.getBool("isPlaying") {
-            // Guard: If native is already paused by remote command, do not let an asynchronous in-flight metadata update revive playing state!
-            if !self.isCurrentlyPlaying && callIsPlaying && (Date().timeIntervalSince1970 - self.lastRemotePauseTime < 0.6) {
-                writeAppLog("NativeTTS", "updateMetadata: dropped stale callIsPlaying=true within 600ms of remote pause")
-            } else {
-                self.isCurrentlyPlaying = callIsPlaying
-                if callIsPlaying {
+                self.isCurrentlyPlaying = isPlaying
+                if isPlaying {
                     self.activateAudioSession()
                     self.wasPlayingBeforeInterruption = false
                     self.isAudioSessionInterrupted = false
@@ -1647,59 +1707,130 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                     self.deactivateAudioSession()
                 }
             }
+            self.updateRemoteCommandsState(isPlaying: self.isCurrentlyPlaying)
+            self.updateNowPlaying(title: title, artist: artist, text: text, isPlaying: self.isCurrentlyPlaying, coverBase64: coverBase64, duration: duration, currentTime: currentTime, chapterIndex: chapterIndex, isExplicitSeekOrNewSentence: false)
+            call.resolve()
         }
-        let isPlaying = self.isCurrentlyPlaying
-        DispatchQueue.main.async {
-            self.updateNowPlaying(title: title, artist: artist, text: text, isPlaying: isPlaying, coverBase64: coverBase64, duration: duration, currentTime: currentTime, chapterIndex: chapterIndex, isExplicitSeekOrNewSentence: false)
+    }
+
+    @objc func updatePlaybackState(_ call: CAPPluginCall) {
+        let isPlaying = call.getBool("isPlaying") ?? false
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { call.resolve(); return }
+            writeAppLog("NativeTTS", "updatePlaybackState called from JS: isPlaying=\(isPlaying)")
+            if !self.isCurrentlyPlaying && isPlaying && (Date().timeIntervalSince1970 - self.lastRemotePauseTime < 0.6) {
+                writeAppLog("NativeTTS", "updatePlaybackState: dropped stale isPlaying=true within 600ms of remote pause")
+            } else {
+                self.isCurrentlyPlaying = isPlaying
+                if isPlaying {
+                    self.activateAudioSession()
+                    self.wasPlayingBeforeInterruption = false
+                    self.isAudioSessionInterrupted = false
+                    self.endInterruptionResumeBgTask()
+                    self.startNowPlayingGuardian()
+                } else {
+                    if !self.isAudioSessionInterrupted && !self.wasPlayingBeforeInterruption {
+                        self.wasPlayingBeforeInterruption = false
+                        self.isAudioSessionInterrupted = false
+                    }
+                    self.stopNowPlayingGuardian()
+                    self.deactivateAudioSession()
+                }
+                self.syncNowPlaying(isPlaying: isPlaying)
+            }
+            call.resolve()
         }
-        call.resolve()
+    }
+
+    @objc func updateMetadata(_ call: CAPPluginCall) {
+        let title = call.getString("title") ?? ""
+        let artist = call.getString("artist") ?? ""
+        let text = call.getString("text")
+        let coverBase64 = call.getString("cover")
+        let duration = call.getDouble("duration")
+        let currentTime = call.getDouble("currentTime")
+        let chapterIndex = call.getInt("chapterIndex")
+        let callIsPlayingOpt = call.getBool("isPlaying")
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { call.resolve(); return }
+            if let callIsPlaying = callIsPlayingOpt {
+                if !self.isCurrentlyPlaying && callIsPlaying && (Date().timeIntervalSince1970 - self.lastRemotePauseTime < 0.6) {
+                    writeAppLog("NativeTTS", "updateMetadata: dropped stale callIsPlaying=true within 600ms of remote pause")
+                } else {
+                    self.isCurrentlyPlaying = callIsPlaying
+                    if callIsPlaying {
+                        self.activateAudioSession()
+                        self.wasPlayingBeforeInterruption = false
+                        self.isAudioSessionInterrupted = false
+                        self.endInterruptionResumeBgTask()
+                        self.startNowPlayingGuardian()
+                    } else {
+                        if !self.isAudioSessionInterrupted && !self.wasPlayingBeforeInterruption {
+                            self.wasPlayingBeforeInterruption = false
+                            self.isAudioSessionInterrupted = false
+                        }
+                        self.stopNowPlayingGuardian()
+                        self.deactivateAudioSession()
+                    }
+                }
+            }
+            self.updateNowPlaying(title: title, artist: artist, text: text, isPlaying: self.isCurrentlyPlaying, coverBase64: coverBase64, duration: duration, currentTime: currentTime, chapterIndex: chapterIndex, isExplicitSeekOrNewSentence: false)
+            call.resolve()
+        }
     }
 
     @objc func stopForegroundService(_ call: CAPPluginCall) {
-        self.wasPlayingBeforeInterruption = false
-        self.isCurrentlyPlaying = false
-        self.currentPlayingChapterIndex = -1
-        self.currentChapterProgressBase = 0.0
-        self.currentArtwork = nil
-        self.lastCoverBase64 = ""
-        self.authoritativeNowPlayingInfo = [:]
-        self.endInterruptionResumeBgTask()
-        self.stopNowPlayingGuardian()
-        self.updateRemoteCommandsState(isPlaying: false)
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { call.resolve(); return }
+            self.wasPlayingBeforeInterruption = false
+            self.wasPlayingBeforeCall = false
+            self.isCurrentlyPlaying = false
+            self.currentPlayingChapterIndex = -1
+            self.currentChapterProgressBase = 0.0
+            self.currentArtwork = nil
+            self.lastCoverBase64 = ""
+            self.authoritativeNowPlayingInfo = [:]
+            self.endCallInterruptionBgTask()
+            self.endInterruptionResumeBgTask()
+            self.stopNowPlayingGuardian()
+            self.updateRemoteCommandsState(isPlaying: false)
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             if #available(iOS 13.0, *) {
                 MPNowPlayingInfoCenter.default().playbackState = .stopped
             }
+            self.deactivateAudioSession()
+            call.resolve()
         }
-        self.deactivateAudioSession()
-        call.resolve()
     }
 
     @objc func getPlaybackSyncState(_ call: CAPPluginCall) {
-        let rate = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?? -1.0
-        let title = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyTitle] as? String ?? ""
-        var stateStr = "unknown"
-        if #available(iOS 13.0, *) {
-            switch MPNowPlayingInfoCenter.default().playbackState {
-            case .playing: stateStr = "playing"
-            case .paused: stateStr = "paused"
-            case .stopped: stateStr = "stopped"
-            case .interrupted: stateStr = "interrupted"
-            default: stateStr = "unknown"
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { call.resolve(); return }
+            let rate = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?? -1.0
+            let title = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyTitle] as? String ?? ""
+            var stateStr = "unknown"
+            if #available(iOS 13.0, *) {
+                switch MPNowPlayingInfoCenter.default().playbackState {
+                case .playing: stateStr = "playing"
+                case .paused: stateStr = "paused"
+                case .stopped: stateStr = "stopped"
+                case .interrupted: stateStr = "interrupted"
+                default: stateStr = "unknown"
+                }
             }
+            call.resolve([
+                "isCurrentlyPlaying": self.isCurrentlyPlaying,
+                "isNativeEngineActive": self.isNativeEngineActive,
+                "currentPlayingSentenceIndex": self.currentPlayingSentenceIndex,
+                "preparedSentenceIndex": self.preparedSentenceIndex,
+                "nativePlayerPlaying": (self.activePlayer?.isPlaying ?? false),
+                "silencePlayerRunning": false,
+                "playbackState": stateStr,
+                "playbackRate": rate,
+                "nowPlayingTitle": title
+            ])
         }
-        call.resolve([
-            "isCurrentlyPlaying": self.isCurrentlyPlaying,
-            "isNativeEngineActive": self.isNativeEngineActive,
-            "currentPlayingSentenceIndex": self.currentPlayingSentenceIndex,
-            "preparedSentenceIndex": self.preparedSentenceIndex,
-            "nativePlayerPlaying": (self.activePlayer?.isPlaying ?? false),
-            "silencePlayerRunning": false,
-            "playbackState": stateStr,
-            "playbackRate": rate,
-            "nowPlayingTitle": title
-        ])
     }
 
     @objc func simulateRemoteCommand(_ call: CAPPluginCall) {
@@ -1953,7 +2084,6 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                 self.isAudioSessionInterrupted = true
                 if self.isCurrentlyPlaying {
                     self.wasPlayingBeforeInterruption = true
-                    self.wasPlayingBeforeCall = true
                     self.beginCallInterruptionBgTask()
                 }
                 self.emergencyPause(reason: "AVAudioSession Interruption Began")
@@ -1966,7 +2096,12 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                     shouldResumeFlag = options.contains(.shouldResume)
                 }
                 writeAppLog("NativeTTS", "Audio session interruption ended. wasPlayingBeforeInterruption=\(self.wasPlayingBeforeInterruption), wasPlayingBeforeCall=\(self.wasPlayingBeforeCall), shouldResumeOption=\(shouldResumeFlag)")
-                self.attemptAutoResume(source: "AudioSession.interruptionEnded")
+                if shouldResumeFlag || self.wasPlayingBeforeCall {
+                    self.attemptAutoResume(source: "AudioSession.interruptionEnded")
+                } else {
+                    self.wasPlayingBeforeInterruption = false
+                    self.isAudioSessionInterrupted = false
+                }
 
             @unknown default:
                 break
@@ -1995,7 +2130,7 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
         self.endInterruptionResumeBgTask()
 
         // Route B: Direct native resumption within 0ms
-        if self.isNativeEngineActive, let player = self.activePlayer {
+        if self.isNativeEngineActive, var player = self.activePlayer {
             player.rate = self.currentPlaybackRate
             player.prepareToPlay()
             var played = player.play()
@@ -2003,6 +2138,8 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                 let savedTime = player.currentTime
                 writeAppLog("NativeTTS", "handleRemotePlay: play() failed, re-creating AVAudioPlayer from \(self.activePlayerFilePath) at time \(savedTime)")
                 do {
+                    player.delegate = nil
+                    player.stop()
                     let newPlayer = try AVAudioPlayer(contentsOf: URL(fileURLWithPath: self.activePlayerFilePath))
                     newPlayer.delegate = self
                     newPlayer.enableRate = true
@@ -2012,6 +2149,7 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                     newPlayer.prepareToPlay()
                     played = newPlayer.play()
                     self.activePlayer = newPlayer
+                    player = newPlayer
                     writeAppLog("NativeTTS", "handleRemotePlay: re-instantiated activePlayer.play() returned \(played)")
                 } catch {
                     writeAppLog("NativeTTS", "handleRemotePlay: failed to re-instantiate activePlayer: \(error.localizedDescription)")
@@ -2022,8 +2160,13 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                     guard let self = self, self.isCurrentlyPlaying else { return }
                     self.activateAudioSession()
-                    let retryPlayed = self.activePlayer?.play() ?? false
-                    writeAppLog("NativeTTS", "handleRemotePlay: fallback retry player.play() returned \(retryPlayed)")
+                    if let activeP = self.activePlayer {
+                        let retryPlayed = activeP.play()
+                        writeAppLog("NativeTTS", "handleRemotePlay: fallback retry player.play() returned \(retryPlayed)")
+                        if retryPlayed {
+                            self.startSentenceWatchdog(expectedDuration: max(0.5, activeP.duration - activeP.currentTime), sentenceIndex: self.currentPlayingSentenceIndex)
+                        }
+                    }
                 }
             }
             self.preparedPlayer?.prepareToPlay()
@@ -2051,15 +2194,26 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
             prep.rate = self.currentPlaybackRate
             prep.prepareToPlay()
             let played = prep.play()
-            self.activePlayerTag = self.preparedPlayerTag
-            self.preparedPlayerTag = 1 - self.activePlayerTag
-            self.preparedPlayer = nil
-            self.currentPlayingSentenceIndex = self.preparedSentenceIndex
-            self.preparedSentenceIndex = -1
-            self.activePlayerFilePath = self.preparedPlayerFilePath
-            self.preparedPlayerFilePath = ""
             if played {
+                self.activePlayer?.delegate = nil
+                self.activePlayer?.stop()
+                self.activePlayerTag = self.preparedPlayerTag
+                self.preparedPlayerTag = 1 - self.activePlayerTag
+                self.preparedPlayer = nil
+                self.currentPlayingSentenceIndex = self.preparedSentenceIndex
+                self.preparedSentenceIndex = -1
+                self.activePlayerFilePath = self.preparedPlayerFilePath
+                self.preparedPlayerFilePath = ""
                 self.startSentenceWatchdog(expectedDuration: prep.duration, sentenceIndex: self.currentPlayingSentenceIndex)
+                let exactElapsed = min(self.currentChapterProgressBase, max(0, self.currentChapterTotalDuration - 0.5))
+                self.authoritativeNowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = exactElapsed
+                let targetRate = Double(self.currentPlaybackRate > 0 ? self.currentPlaybackRate : 1.0)
+                self.authoritativeNowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = targetRate
+                self.authoritativeNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = targetRate
+                self.notifyListeners("sentenceStarted", data: [
+                    "index": self.currentPlayingSentenceIndex,
+                    "duration": prep.duration
+                ])
             }
             writeAppLog("NativeTTS", "handleRemotePlay: native preparedPlayer.play() returned \(played)")
             self.startNowPlayingGuardian()
@@ -2292,11 +2446,26 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
     func handleRemoteStop() {
         if shouldThrottleRemoteCommand(type: "stop") { return }
         writeAppLog("NativeTTS", "handleRemoteStop BEGIN")
+        self.pendingResumeWorkItem?.cancel()
+        self.pendingResumeWorkItem = nil
+        self.isNativeEngineActive = false
         self.isCurrentlyPlaying = false
         self.wasPlayingBeforeInterruption = false
         self.wasPlayingBeforeCall = false
         self.isAudioSessionInterrupted = false
+        self.currentPlayingSentenceIndex = -1
+        self.preparedSentenceIndex = -1
+        self.activePlayerFilePath = ""
+        self.preparedPlayerFilePath = ""
         self.stopSentenceWatchdog()
+        self.playerA?.delegate = nil
+        self.playerA?.stop()
+        self.playerA = nil
+        self.playerB?.delegate = nil
+        self.playerB?.stop()
+        self.playerB = nil
+        self.endCallInterruptionBgTask()
+        self.endSentenceGapBgTask()
         self.endInterruptionResumeBgTask()
         self.stopNowPlayingGuardian()
         self.updateRemoteCommandsState(isPlaying: false)

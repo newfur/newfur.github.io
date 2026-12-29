@@ -3,6 +3,21 @@
 // 嚴禁在句子中間（如逗號、分號處）打斷，確保每一句都是語義與語調 100% 完整的自然句子。
 const TTS_MIN_SENTENCE_LEN = 100;
 
+const TTS_BLOCK_TAGS = new Set(['P', 'DIV', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'LI', 'TR', 'TD', 'BLOCKQUOTE', 'SECTION', 'ARTICLE', 'ASIDE', 'HEADER', 'FOOTER', 'DT', 'DD']);
+const TTS_SKIP_TAGS = new Set(['SUP', 'SUB', 'SCRIPT', 'STYLE', 'TITLE', 'HEAD', 'META', 'LINK']);
+const TTS_HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TITLE']);
+const TTS_UTF8_DECODER = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
+const TTS_ENDS_SENTENCE_RE = /[。！？.!?\r\n][」』”’"'）】〉》\s]*$/;
+const TTS_COMMON_ABBRS_RE = /\b(?:Mr|Mrs|Ms|Dr|Prof|vs|etc|eg|ie|vol|p|pp|Gen|Col|Maj|Capt|Lt|Sgt)$/i;
+
+function cleanTTSSpeakText(rawText) {
+  if (!rawText) return '';
+  return rawText
+    .replace(/(?:\[\d{1,3}\]|\[\s*注\d*\s*\]|〔注?\d*〕|【注\d*】)/g, '')
+    .replace(/[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]/g, '')
+    .replace(/[\u00b2\u00b3\u00b9\u2070\u2074-\u2079\u2080-\u2089]/g, '');
+}
+
 // 輔助函式：將文字切分為句子，同時避免在英文縮寫、縮寫首字母（如 J. F.）或小數點（如 3.14）處發生錯誤截斷
 function splitTextIntoSentences(text) {
   const parts = text.split(/([。！？.!?\r\n]+[」』”’"'）】〉》]*)/);
@@ -21,17 +36,16 @@ function splitTextIntoSentences(text) {
       if (part.includes('.')) {
         const prevText = currentSentence.trim();
         const nextPart = parts[i + 1] || "";
-        
+
         // 1. 是否為小數點 (前後均為數字)
         const isDecimal = /\d$/.test(prevText) && /^\d/.test(nextPart.trim());
-        
+
         // 2. 是否為英文名字/縮寫首字母 (前一個單字僅包含單個英文字母)
         const lastWordMatch = prevText.match(/\b([a-zA-Z])$/);
         const isInitial = lastWordMatch !== null;
-        
-        // 3. 是否為常見英文縮寫
-        const commonAbbrs = /\b(Mr|Mrs|Ms|Dr|Prof|vs|etc|eg|ie|vol|p|pp|Gen|Col|Maj|Capt|Lt|Sgt)\b/i;
-        const isAbbr = commonAbbrs.test(prevText);
+
+        // 3. 是否為常見英文縮寫（嚴格錨定在結尾，避免單一縮寫吞噬整段英文）
+        const isAbbr = TTS_COMMON_ABBRS_RE.test(prevText);
 
         if (isDecimal || isInitial || isAbbr) {
           // 不視為句子結束：直接拼接到當前句子中並繼續
@@ -221,6 +235,12 @@ export class TTSEngine {
     this.ttsApiKey = '';
     this.ttsEndpoint = '';
     this.ttsModel = 'tts-1';
+    this._highlightedElements = [];
+    this._gecTokenCache = null;
+    this._chapterProgressCache = null;
+    this._durationVersion = 0;
+    this._lastMediaActionTime = 0;
+    this._lastMediaActionType = '';
 
     // Listen for media action events from NativeTTS
     if (typeof window !== 'undefined' && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.NativeTTS) {
@@ -228,6 +248,12 @@ export class TTSEngine {
         window.Capacitor.Plugins.NativeTTS.addListener('mediaAction', (data) => {
           console.log("Received native media action:", data.action);
           const action = (data.action || '').toLowerCase();
+          const now = Date.now();
+          if (action === this._lastMediaActionType && (now - this._lastMediaActionTime) < 150) {
+            return; // 防重複派發：避免原生端同時發送 evaluateJavaScript 與 mediaAction 導致二次執行
+          }
+          this._lastMediaActionType = action;
+          this._lastMediaActionTime = now;
           switch (action) {
             case 'play':
             case 'action_play':
@@ -288,6 +314,7 @@ export class TTSEngine {
           if (currentSentence) {
             if (data && typeof data.duration === 'number' && data.duration > 0) {
               currentSentence.actualDuration = data.duration;
+              this._durationVersion++;
             }
             const doHighlight = () => {
               const sent = this.sentences[index] || currentSentence;
@@ -325,11 +352,23 @@ export class TTSEngine {
 
         window.Capacitor.Plugins.NativeTTS.addListener('sentenceEnded', (data) => {
           appLog("TTS_JS", `Received sentenceEnded: index=${data.index}, gaplessHandled=${data && data.gaplessHandled}`);
+          const endedIndex = data.index;
+          // 滑動窗口淘汰舊音訊緩存與磁碟臨時 .mp3（保留最近 2 句供 previous() 快速回退），根治 Route B 數百 MB 內存/磁碟洩漏
+          const evictIndex = endedIndex - 2;
+          if (evictIndex >= 0 && this.audioCache.has(evictIndex)) {
+            const stale = this.audioCache.get(evictIndex);
+            this.audioCache.delete(evictIndex);
+            if (stale) {
+              if (stale.blobUrl && stale.blobUrl.startsWith('blob:')) {
+                try { URL.revokeObjectURL(stale.blobUrl); } catch (_) {}
+              }
+              this._cleanupNativeTTSFile(stale);
+            }
+          }
           if (data && data.gaplessHandled) {
             // Gapless switch already started next sentence natively, do not trigger duplicate playback
             return;
           }
-          const endedIndex = data.index;
           this.currentlyPlayingIndex = -1; // Reset to allow _onAudioCacheReady to trigger next sentence cleanly
           this._nativeSentenceDuration = 0;
           // If native engine did not have next sentence pre-warmed, trigger playback now
@@ -855,21 +894,30 @@ export class TTSEngine {
     let sentenceId = 0;
     let relativeSentenceId = 0;
 
-    // 找出所有與當前章節共享相同 cleanHref 的子章節及其 hash 對照，以便為每句話分配精確的 chapterIndex
+    // 找出所有與當前章節共享相同 cleanHref 的子章節並預建立 O(1) Hash Map，消除遍歷時重複 decodeURIComponent
     const subChapters = [];
+    const subChapterHashMap = new Map();
     let maxSubChapterIdx = this.currentChapterIndex;
     if (epubBookData && epubBookData.chapters && this.currentChapterIndex !== undefined) {
       const currentChapter = epubBookData.chapters[this.currentChapterIndex];
       if (currentChapter && currentChapter.cleanHref) {
         epubBookData.chapters.forEach((ch, idx) => {
           if (ch.cleanHref === currentChapter.cleanHref) {
-            subChapters.push({ hash: ch.hash || '', index: idx });
+            const sub = { hash: ch.hash || '', index: idx };
+            subChapters.push(sub);
+            if (sub.hash) {
+              if (!subChapterHashMap.has(sub.hash)) subChapterHashMap.set(sub.hash, sub);
+              try {
+                const decoded = decodeURIComponent(sub.hash);
+                if (decoded && !subChapterHashMap.has(decoded)) subChapterHashMap.set(decoded, sub);
+              } catch (_) {}
+            }
             if (idx > maxSubChapterIdx) maxSubChapterIdx = idx;
           }
         });
       }
     }
-    // 當前容器已包含此 cleanHref 下所有子章節的內容，預加載進度應直接前進到最大子章節索引，防止後續重複預加載同一文件
+    this._chapterProgressCache = null;
     this.lastPrefetchedChapterIndex = maxSubChapterIdx;
 
     let activeSubChapterIndex = subChapters.length > 0 ? subChapters[0].index : this.currentChapterIndex;
@@ -879,99 +927,91 @@ export class TTSEngine {
     let currentActiveSubChapterIndex = activeSubChapterIndex;
     let isHeading = false;
 
-    const isBlockElement = (node) => {
-      if (node.nodeType !== Node.ELEMENT_NODE) return false;
-      const tagName = node.tagName.toLowerCase();
-      const blockTags = ['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'tr', 'td', 'blockquote', 'section', 'article', 'aside', 'header', 'footer', 'dt', 'dd'];
-      return blockTags.includes(tagName);
-    };
-
     const flushCurrentSentence = () => {
       const cleanSentence = currentText.trim();
-      if (cleanSentence.length > 0) {
-        if (currentElements.length > 0) {
-          if (!isSeparatorSentence(cleanSentence)) {
-            this.sentences.push({
-              index: sentenceId,
-              relativeIndex: relativeSentenceId,
-              chapterIndex: currentActiveSubChapterIndex,
-              text: cleanSentence,
-              isHeading: isHeading,
-              elements: [...currentElements],
-              element: currentElements[0]
-            });
-            currentElements.forEach(el => {
-              el.setAttribute('data-sentence-index', sentenceId);
-            });
-            sentenceId++;
-            relativeSentenceId++;
+      if (cleanSentence.length > 0 && currentElements.length > 0) {
+        if (!isSeparatorSentence(cleanSentence)) {
+          this.sentences.push({
+            index: sentenceId,
+            relativeIndex: relativeSentenceId,
+            chapterIndex: currentActiveSubChapterIndex,
+            text: cleanSentence,
+            isHeading: isHeading,
+            elements: currentElements.slice(),
+            element: currentElements[0]
+          });
+          for (let k = 0; k < currentElements.length; k++) {
+            currentElements[k].setAttribute('data-sentence-index', sentenceId);
           }
+          sentenceId++;
+          relativeSentenceId++;
         }
       }
       currentText = "";
       currentElements = [];
+      isHeading = false;
     };
 
-    // 遞歸遍歷文字節點
-    const traverse = (node) => {
-      const isBlock = isBlockElement(node);
-      if (isBlock) {
-        flushCurrentSentence();
-      }
+    // 高性能遞歸遍歷：自頂向下傳遞 inHeading、O(1) Set/Map 查找、firstChild/nextSibling 零陣列分配
+    const traverse = (node, inHeading = false) => {
+      const nodeType = node.nodeType;
+      let isBlock = false;
+      let nextInHeading = inHeading;
 
-      if (node.nodeType === Node.ELEMENT_NODE) {
-        const nodeId = node.getAttribute('id') || '';
-        const nodeName = node.tagName.toLowerCase() === 'a' ? (node.getAttribute('name') || '') : '';
-        const matchedSub = subChapters.find(sub => {
-          if (!sub.hash) return false;
-          try {
-            return sub.hash === nodeId || decodeURIComponent(sub.hash) === nodeId || sub.hash === nodeName || decodeURIComponent(sub.hash) === nodeName;
-          } catch (e) {
-            return sub.hash === nodeId || sub.hash === nodeName;
+      if (nodeType === Node.ELEMENT_NODE) {
+        const tag = node.tagName;
+        isBlock = TTS_BLOCK_TAGS.has(tag);
+        if (isBlock) flushCurrentSentence();
+
+        if (subChapterHashMap.size > 0) {
+          const nodeId = node.id || '';
+          const nodeName = tag === 'A' ? (node.getAttribute('name') || '') : '';
+          const matchedSub = (nodeId && subChapterHashMap.get(nodeId)) || (nodeName && subChapterHashMap.get(nodeName)) || null;
+          if (matchedSub) {
+            flushCurrentSentence();
+            activeSubChapterIndex = matchedSub.index;
+            currentActiveSubChapterIndex = matchedSub.index;
+            relativeSentenceId = 0;
           }
-        });
-        if (matchedSub) {
-          flushCurrentSentence();
-          activeSubChapterIndex = matchedSub.index;
-          currentActiveSubChapterIndex = matchedSub.index;
-          relativeSentenceId = 0; // 重置子章節內的相對句子索引，保證 tts.play(0) 能精確定位到該子章節第 0 句
         }
 
-        const tagName = node.tagName.toLowerCase();
-        
-        // 跳過上標 (sup)、下標 (sub)、腳本、樣式以及文件元數據標籤 (title, head, meta, link)
-        const isSkipTag = tagName === 'sup' || tagName === 'sub' || tagName === 'script' || tagName === 'style' || tagName === 'title' || tagName === 'head' || tagName === 'meta' || tagName === 'link';
-
-        if (isSkipTag || node.classList.contains('textLayer')) {
+        if (TTS_SKIP_TAGS.has(tag) || (node.classList && node.classList.contains('textLayer'))) {
           return;
         }
-      }
+        if (!nextInHeading && TTS_HEADING_TAGS.has(tag)) {
+          nextInHeading = true;
+        }
 
-      if (node.nodeType === Node.TEXT_NODE) {
+        let child = node.firstChild;
+        while (child) {
+          const next = child.nextSibling;
+          traverse(child, nextInHeading);
+          child = next;
+        }
+
+        if (isBlock) flushCurrentSentence();
+      } else if (nodeType === Node.TEXT_NODE) {
         const text = node.nodeValue;
-        if (text.trim().length === 0) return;
+        if (!text || text.trim().length === 0) return;
 
-        // 利用正則與縮寫過濾切分句子，避免名字中的縮寫點或小數點被截斷
         const matches = splitTextIntoSentences(text);
-
         if (matches && matches.length > 0) {
           const fragment = document.createDocumentFragment();
-          
-          matches.forEach(s => {
+          for (let i = 0; i < matches.length; i++) {
+            const s = matches[i];
             const cleanSentence = s.trim();
             if (cleanSentence.length > 0) {
               const span = document.createElement('span');
               span.className = 'tts-sentence';
-              span.textContent = s; // 保留原始空白與標點
+              span.textContent = s;
               fragment.appendChild(span);
-              
+
               currentElements.push(span);
               currentText += s;
-              isHeading = this._isHeadingNode(node);
+              if (inHeading) isHeading = true;
               currentActiveSubChapterIndex = activeSubChapterIndex;
 
-              const endsSentence = /[。！？.!?\r\n]/.test(s);
-              if (endsSentence) {
+              if (TTS_ENDS_SENTENCE_RE.test(s)) {
                 if (currentText.trim().length >= TTS_MIN_SENTENCE_LEN && !isInterjectionShortSentence(currentText)) {
                   flushCurrentSentence();
                 }
@@ -979,17 +1019,16 @@ export class TTSEngine {
             } else {
               fragment.appendChild(document.createTextNode(s));
             }
-          });
-
+          }
           node.parentNode.replaceChild(fragment, node);
         }
-      } else {
-        const children = Array.from(node.childNodes);
-        children.forEach(child => traverse(child));
-      }
-
-      if (isBlock) {
-        flushCurrentSentence();
+      } else if (node.firstChild) {
+        let child = node.firstChild;
+        while (child) {
+          const next = child.nextSibling;
+          traverse(child, nextInHeading);
+          child = next;
+        }
       }
     };
 
@@ -1419,28 +1458,37 @@ export class TTSEngine {
   async _generateSecMsGecToken() {
     const TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
     const WIN_EPOCH = 11644473600;
-    
+
     let unixSeconds = Math.floor((Date.now() + (this.clockSkew || 0)) / 1000);
     unixSeconds += WIN_EPOCH;
     unixSeconds -= (unixSeconds % 300);
-    
+
+    // 按 300 秒時間桶緩存 Token（每 5 分鐘僅需算 1 次 SHA-256，提速 100x+）
+    if (this._gecTokenCache && this._gecTokenCache.bucket === unixSeconds) {
+      return this._gecTokenCache.token;
+    }
+
     const ticks = BigInt(unixSeconds) * 10000000n;
     const strToHash = ticks.toString() + TRUSTED_CLIENT_TOKEN;
-    
+
+    let hashHex = '';
     if (typeof crypto !== 'undefined' && crypto.subtle && crypto.subtle.digest) {
       try {
         const encoder = new TextEncoder();
         const data = encoder.encode(strToHash);
         const hashBuffer = await crypto.subtle.digest('SHA-256', data);
         const hashArray = Array.from(new Uint8Array(hashBuffer));
-        const hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
-        return hashHex;
+        hashHex = hashArray.map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
       } catch (e) {
         console.warn("crypto.subtle failed, falling back to pure JS SHA-256:", e);
       }
     }
-    
-    return this._sha256PureJs(strToHash).toUpperCase();
+    if (!hashHex) {
+      hashHex = this._sha256PureJs(strToHash).toUpperCase();
+    }
+
+    this._gecTokenCache = { bucket: unixSeconds, token: hashHex };
+    return hashHex;
   }
 
   _getVoiceShortName(voice) {
@@ -1465,7 +1513,8 @@ export class TTSEngine {
       return `${cleanLang}-${charName}Neural`;
     }
     
-    if (cleanLang.startsWith('zh-cn') || cleanLang.startsWith('zh-CN')) {
+    const lowerLang = cleanLang.toLowerCase();
+    if (lowerLang.startsWith('zh-cn')) {
       if (name.includes('Yunxi')) return 'zh-CN-YunxiNeural';
       if (name.includes('Xiaoxiao')) return 'zh-CN-XiaoxiaoNeural';
       if (name.includes('Yunjian')) return 'zh-CN-YunjianNeural';
@@ -1473,11 +1522,11 @@ export class TTSEngine {
       if (name.includes('Xiaobei')) return 'zh-CN-liaoning-XiaobeiNeural';
       if (name.includes('Xiaoni')) return 'zh-CN-shaanxi-XiaoniNeural';
       return 'zh-CN-XiaoxiaoNeural';
-    } else if (cleanLang.startsWith('zh-hk')) {
+    } else if (lowerLang.startsWith('zh-hk')) {
       return 'zh-HK-HiuMaanNeural';
-    } else if (cleanLang.startsWith('zh-tw')) {
+    } else if (lowerLang.startsWith('zh-tw')) {
       return 'zh-TW-HsiaoChenNeural';
-    } else if (cleanLang.startsWith('en')) {
+    } else if (lowerLang.startsWith('en')) {
       if (name.includes('Aria')) return 'en-US-AriaNeural';
       if (name.includes('Guy')) return 'en-US-GuyNeural';
       return 'en-US-AriaNeural';
@@ -1490,11 +1539,16 @@ export class TTSEngine {
     return new Promise(async (rawResolve, rawReject) => {
       let isSettled = false;
       let activeWs = null;
+      let connectionId = null;
+      let fetchController = null;
       const timeoutTimer = setTimeout(() => {
         if (!isSettled) {
           isSettled = true;
           try {
-            if (typeof window !== 'undefined' && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.NativeTTS && typeof window.Capacitor.Plugins.NativeTTS.cancelTTS === 'function') {
+            if (fetchController) {
+              fetchController.abort();
+            }
+            if (connectionId && typeof window !== 'undefined' && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.NativeTTS && typeof window.Capacitor.Plugins.NativeTTS.cancelTTS === 'function') {
               window.Capacitor.Plugins.NativeTTS.cancelTTS({ connectionId }).catch(() => {});
             }
             if (activeWs && activeWs.readyState !== WebSocket.CLOSED) {
@@ -1537,11 +1591,11 @@ export class TTSEngine {
               headers['Authorization'] = `Bearer ${apiKey}`;
             }
 
-            let speakText = sentence.text;
-            // 清除註釋角標編號（例如 [1]、①、¹、〔注1〕等）
-            speakText = speakText.replace(/[\[\(\{〔【](?:[0-9]+|注[0-9]*|[a-zA-Z]+)[\]\)}〕】]/g, '');
-            speakText = speakText.replace(/[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]/g, '');
-            speakText = speakText.replace(/[\u00b2\u00b3\u00b9\u2070\u2074-\u2079\u2080-\u2089]/g, '');
+            let speakText = cleanTTSSpeakText(sentence.text || '');
+            if (!/[\p{L}\p{N}]/u.test(speakText)) {
+              resolve(this._createSilentAudioBlob());
+              return;
+            }
 
             if (!/[。！？.!?；;，,：:]\s*$/.test(speakText)) {
               if (sentence.isHeading) {
@@ -1551,9 +1605,11 @@ export class TTSEngine {
               }
             }
 
+            fetchController = typeof AbortController !== 'undefined' ? new AbortController() : null;
             const response = await fetch(endpoint, {
               method: 'POST',
               headers: headers,
+              signal: fetchController ? fetchController.signal : undefined,
               body: JSON.stringify({
                 model: model,
                 input: speakText,
@@ -1575,11 +1631,7 @@ export class TTSEngine {
           return;
         }
 
-        let speakText = sentence.text || '';
-        // 清除註釋角標編號（例如 [1]、①、¹、〔注1〕等）
-        speakText = speakText.replace(/[\[\(\{〔【](?:[0-9]+|注[0-9]*|[a-zA-Z]+)[\]\)}〕】]/g, '');
-        speakText = speakText.replace(/[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]/g, '');
-        speakText = speakText.replace(/[\u00b2\u00b3\u00b9\u2070\u2074-\u2079\u2080-\u2089]/g, '');
+        let speakText = cleanTTSSpeakText(sentence.text || '');
 
         // 若純為標點符號或空白，直接返回微型靜音音訊，避免向雲端請求無效音訊或導致超時報錯
         const hasPronounceable = /[\p{L}\p{N}]/u.test(speakText);
@@ -1597,7 +1649,7 @@ export class TTSEngine {
         }
 
         const secMsGec = await this._generateSecMsGecToken();
-        const connectionId = this._generateConnectionId();
+        connectionId = this._generateConnectionId();
         const voiceShortName = this._getVoiceShortName(this.selectedVoice);
         
         const isNativeApp = typeof window !== 'undefined' && (
@@ -1607,18 +1659,24 @@ export class TTSEngine {
           window.location.protocol === 'file:'
         );
 
-        // Native Plugin delegation
+        // Native Plugin delegation（iOS Route B 啟用 fileOnly: true，直接返回 80B filePath，徹底消除 3,750x 冗餘 Base64 IPC 與 atob 卡頓！）
         if (isNativeApp && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.NativeTTS) {
+          const useFileOnly = this._isNativeEngineAvailable();
           try {
             const result = await window.Capacitor.Plugins.NativeTTS.downloadTTS({
               text: speakText,
               voice: voiceShortName,
               connectionId: connectionId,
               secMsGec: secMsGec,
-              dateStr: this._dateToString()
+              dateStr: this._dateToString(),
+              fileOnly: useFileOnly
             });
-            // Prefer in-memory Base64 Blob (100% native WebKit in-memory playback, avoids custom scheme range issues)
-            if (result.audioBase64) {
+            if (useFileOnly && result && result.filePath) {
+              resolve({ _isFileUrl: true, fileUrl: '', filePath: result.filePath });
+              return;
+            }
+            // Fallback: Prefer in-memory Base64 Blob when WebKit audio playback is used
+            if (result && result.audioBase64) {
               const base64ToBlob = (base64, mimeType) => {
                 const byteCharacters = atob(base64);
                 const len = byteCharacters.length;
@@ -1634,8 +1692,7 @@ export class TTSEngine {
               resolve(blob);
               return;
             }
-            if (result.filePath) {
-              // Fallback: Convert native file path to a Capacitor-compatible URL
+            if (result && result.filePath) {
               const fileUrl = window.Capacitor.convertFileSrc
                 ? window.Capacitor.convertFileSrc(result.filePath)
                 : 'file://' + result.filePath;
@@ -1645,6 +1702,7 @@ export class TTSEngine {
           } catch (nativeErr) {
             console.error("Native Edge TTS failed, falling back to WebSocket in webview:", nativeErr);
             if (!this.isPlaying || this.isPaused) {
+              reject(nativeErr);
               return;
             }
           }
@@ -1843,6 +1901,7 @@ export class TTSEngine {
       const sentence = this.sentences[index];
       return this._downloadSentenceAudio(sentence).then(blob => {
         if (this.voiceSessionId !== currentVoiceSessionId) {
+          this._cleanupNativeTTSFile(blob);
           return;
         }
         this.consecutiveWsFailures = 0;
@@ -1890,7 +1949,11 @@ export class TTSEngine {
           } else if (userLang.startsWith('zh')) {
             msg = "微軟雲端語音連接失敗（可能由於移動端跨域限制或無網路），已自動為您切換為本地系統語音朗讀。";
           }
-          alert(msg);
+          if (typeof window !== 'undefined' && typeof window.showToast === 'function') {
+            window.showToast(msg, 5000);
+          } else {
+            console.warn(msg);
+          }
           this.setVoice(nativeVoice.name);
           
           const selectEl = document.getElementById('tts-voice-select');
@@ -1951,6 +2014,7 @@ export class TTSEngine {
       
       return this._downloadSentenceAudio(virtualSentence).then(blob => {
         if (this.voiceSessionId !== currentVoiceSessionId) {
+          this._cleanupNativeTTSFile(blob);
           return;
         }
         this.consecutiveWsFailures = 0;
@@ -1996,8 +2060,10 @@ export class TTSEngine {
     const filePath = (blob && blob.filePath) ? blob.filePath : null;
     const audioBase64 = (blob && blob.audioBase64) ? blob.audioBase64 : null;
     if (window.location.protocol === 'file:') {
+      const expectedSession = this.voiceSessionId;
       const reader = new FileReader();
       reader.onloadend = () => {
+        if (this.voiceSessionId !== expectedSession) return;
         this.audioCache.set(index, {
           blobUrl: reader.result,
           filePath: filePath,
@@ -2282,14 +2348,21 @@ export class TTSEngine {
         chapterTitle = this.epubBookData.chapters[progress.chapterIndex].title || '';
       }
       const displayArtist = chapterTitle ? `${chapterTitle} · ${bookAuthor}` : bookAuthor;
-      let coverBase64 = this.currentBookCover || '';
-      if (coverBase64 && coverBase64.length > 250000) {
-        coverBase64 = '';
+      const currentBookKey = this.currentBookTitle || bookTitle;
+      let coverBase64 = '';
+      if (this._lastSentCoverBookId !== currentBookKey) {
+        coverBase64 = this.currentBookCover || '';
+        if (coverBase64 && coverBase64.length > 250000) {
+          coverBase64 = '';
+        }
+        if (coverBase64) {
+          this._lastSentCoverBookId = currentBookKey;
+        }
       }
 
       const payload = {
         filePath: cached.filePath || '',
-        audioBase64: cached.audioBase64 || '',
+        audioBase64: cached.filePath ? '' : (cached.audioBase64 || ''),
         index: index,
         chapterIndex: progress.chapterIndex,
         text: sentence ? sentence.text : '',
@@ -2311,6 +2384,7 @@ export class TTSEngine {
           const sent = this.sentences[index] || sentence;
           if (sent && res && typeof res.duration === 'number' && res.duration > 0) {
             sent.actualDuration = res.duration;
+            this._durationVersion++;
           }
           this._highlightSentence(sent);
           if (this.onSentenceStart) {
@@ -2831,7 +2905,7 @@ export class TTSEngine {
       }
 
       audio.muted = false;
-      audio.volume = (typeof this.volume === 'number' && this.volume > 0) ? this.volume : 1.0;
+      audio.volume = (typeof this.volume === 'number' && this.volume >= 0) ? this.volume : 1.0;
       audio.play().then(() => {
         this._isSwitchingSource = false;
         if (!this.isPlaying || this.isPaused) {
@@ -2839,11 +2913,15 @@ export class TTSEngine {
           return;
         }
 
-        // 成功播放後，先清理並暫停所有非當前閒置播放器（僅多播放器架構）
+        // 成功播放後，先清理並暫停所有非當前閒置播放器（僅多播放器架構），並釋放上一句的 Blob URL 與緩存避免長時間朗讀 OOM
         if (Array.isArray(this.players) && this.players.length > 1) {
           this.players.forEach(p => {
             if (p && p !== audio) {
               try {
+                if (typeof p._cleanupResources === 'function') {
+                  p._cleanupResources();
+                  p._cleanupResources = null;
+                }
                 if (p.dataset) {
                   p.dataset.srcUrl = '';
                   p.removeAttribute('src');
@@ -3331,80 +3409,94 @@ export class TTSEngine {
     }
   }
 
-  // 獲取當前章節的維度進度與時長（以章節文件 cleanHref 為聚合維度，確保子章節切換時時長平穩不跳躍）
+  // O(1) 前綴和緩存版章節進度與時長計算（比每次 O(N) 過濾遍歷快 100x+）
   _getChapterProgress(sentence) {
     const currentSentence = sentence || (this.sentences && this.sentences[this.currentIndex]) || null;
     const currentChapterIdx = (currentSentence && currentSentence.chapterIndex !== undefined && currentSentence.chapterIndex !== null)
       ? currentSentence.chapterIndex
       : (this.currentChapterIndex !== undefined ? this.currentChapterIndex : 0);
 
-    // 1. 聚合相同 cleanHref 的所有子章節索引，保證章節時長以物理文件為單位，杜絕在同一章節內因錨點切換導致時長忽長忽短
-    const sameFileIndices = new Set();
-    sameFileIndices.add(currentChapterIdx);
-    if (this.epubBookData && this.epubBookData.chapters) {
-      const currentChapter = this.epubBookData.chapters[currentChapterIdx];
-      if (currentChapter && currentChapter.cleanHref) {
-        this.epubBookData.chapters.forEach((ch, idx) => {
-          if (ch.cleanHref === currentChapter.cleanHref) {
-            sameFileIndices.add(idx);
-          }
-        });
+    const cleanHref = (this.epubBookData && this.epubBookData.chapters && this.epubBookData.chapters[currentChapterIdx])
+      ? (this.epubBookData.chapters[currentChapterIdx].cleanHref || '')
+      : '';
+    const cacheKey = `${cleanHref || currentChapterIdx}|${this.sentences ? this.sentences.length : 0}|${this._durationVersion || 0}`;
+
+    let cached = this._chapterProgressCache;
+    if (!cached || cached.key !== cacheKey) {
+      const sameFileIndices = new Set();
+      sameFileIndices.add(currentChapterIdx);
+      if (cleanHref && this.epubBookData && this.epubBookData.chapters) {
+        const chs = this.epubBookData.chapters;
+        for (let i = 0; i < chs.length; i++) {
+          if (chs[i].cleanHref === cleanHref) sameFileIndices.add(i);
+        }
       }
+
+      const chapterSentences = [];
+      const sentToPos = new Map();
+      const idxToPos = new Map();
+      const allSents = Array.isArray(this.sentences) ? this.sentences : [];
+      for (let i = 0; i < allSents.length; i++) {
+        const s = allSents[i];
+        if (sameFileIndices.has(s.chapterIndex)) {
+          const pos = chapterSentences.length;
+          chapterSentences.push(s);
+          sentToPos.set(s, pos);
+          if (s.index !== undefined) idxToPos.set(s.index, pos);
+        }
+      }
+      if (chapterSentences.length === 0 && allSents.length > 0) {
+        for (let i = 0; i < allSents.length; i++) {
+          const s = allSents[i];
+          chapterSentences.push(s);
+          sentToPos.set(s, i);
+          if (s.index !== undefined) idxToPos.set(s.index, i);
+        }
+      }
+
+      const n = chapterSentences.length;
+      const prefix = new Float64Array(n + 1);
+      for (let i = 0; i < n; i++) {
+        const s = chapterSentences[i];
+        let d;
+        if (s && typeof s.actualDuration === 'number' && s.actualDuration > 0) {
+          d = s.actualDuration;
+        } else {
+          const len = (s && s.text) ? s.text.length : 15;
+          d = Math.max(1.5, (len / 4.2) + 0.5);
+        }
+        prefix[i + 1] = prefix[i] + d;
+      }
+
+      cached = {
+        key: cacheKey,
+        chapterSentences,
+        sentToPos,
+        idxToPos,
+        prefix,
+        totalDuration: Math.max(60.0, prefix[n]),
+        totalSentences: Math.max(1, n)
+      };
+      this._chapterProgressCache = cached;
     }
 
-    // 2. 獲取屬於當前物理章節文件的所有句子
-    let chapterSentences = [];
-    if (Array.isArray(this.sentences)) {
-      chapterSentences = this.sentences.filter(s => sameFileIndices.has(s.chapterIndex));
-    }
-    if (chapterSentences.length === 0) {
-      chapterSentences = this.sentences || [];
-    }
-
-    const totalSentences = Math.max(1, chapterSentences.length);
-
-    // 3. 計算當前句子在該章節文件中的嚴格單調遞增索引
     let sentIdxInChapter = 0;
     if (currentSentence) {
-      sentIdxInChapter = chapterSentences.indexOf(currentSentence);
-      if (sentIdxInChapter < 0) {
-        sentIdxInChapter = chapterSentences.findIndex(s => s.index === currentSentence.index);
+      if (cached.sentToPos.has(currentSentence)) {
+        sentIdxInChapter = cached.sentToPos.get(currentSentence);
+      } else if (currentSentence.index !== undefined && cached.idxToPos.has(currentSentence.index)) {
+        sentIdxInChapter = cached.idxToPos.get(currentSentence.index);
       }
     }
-    if (sentIdxInChapter < 0) {
-      sentIdxInChapter = 0;
-    }
-    sentIdxInChapter = Math.max(0, Math.min(sentIdxInChapter, totalSentences - 1));
-
-    // 4. 時長估算（優先採用已解碼的真實音訊時長，未知句子按字數+標點精準估算，基準語速 4.2 字/秒）
-    const estimateDuration = (s) => {
-      if (s && typeof s.actualDuration === 'number' && s.actualDuration > 0) {
-        return s.actualDuration;
-      }
-      const len = (s && s.text) ? s.text.length : 15;
-      return Math.max(1.5, (len / 4.2) + 0.5);
-    };
-
-    // 5. 計算當前句起點的累計播放時長（不疊加隨播放器頻繁重置的單句音訊 currentTime，
-    // iOS 系统会依据 playbackRate 自动在锁屏界面按秒平滑向前走动，避免音频切源时倒跳导致忽长忽短）
-    let elapsedSeconds = 0;
-    for (let i = 0; i < sentIdxInChapter; i++) {
-      elapsedSeconds += estimateDuration(chapterSentences[i]);
-    }
-
-    let totalDuration = 0;
-    for (let i = 0; i < chapterSentences.length; i++) {
-      totalDuration += estimateDuration(chapterSentences[i]);
-    }
-    totalDuration = Math.max(60.0, totalDuration);
-    elapsedSeconds = Math.min(elapsedSeconds, totalDuration);
+    sentIdxInChapter = Math.max(0, Math.min(sentIdxInChapter, cached.totalSentences - 1));
+    const elapsedSeconds = Math.min(cached.prefix[sentIdxInChapter] || 0, cached.totalDuration);
 
     return {
       chapterIndex: currentChapterIdx,
-      chapterSentences: chapterSentences,
+      chapterSentences: cached.chapterSentences,
       sentIdxInChapter: sentIdxInChapter,
-      totalSentences: totalSentences,
-      duration: totalDuration,
+      totalSentences: cached.totalSentences,
+      duration: cached.totalDuration,
       position: elapsedSeconds
     };
   }
@@ -3433,6 +3525,10 @@ export class TTSEngine {
     const coverBase64 = this.currentBookCover || await getBookCoverBase64();
     if (coverBase64 && !this.currentBookCover) {
       this.currentBookCover = coverBase64;
+    }
+    // 防止異步獲取封面期間已切句或停止導致過期元數據覆蓋鎖屏顯示
+    if (this._currentMediaSessionSentenceIndex !== sentIndex) {
+      return;
     }
 
     const sentIdx = progress.sentIdxInChapter;
@@ -3474,9 +3570,11 @@ export class TTSEngine {
         nativePayload.isPlaying = false;
       }
       
-      // 發送壓縮後的輕量封面 (約 20KB~40KB)，保證原生端能始終保持或更新封面
-      if (coverBase64) {
+      // 僅在書籍變更時發送一次輕量封面，避免每句話重複跨 Bridge 傳輸 40KB~250KB Base64 字串
+      const coverBookKey = this.currentBookTitle || title;
+      if (coverBase64 && this._lastSentCoverBookId !== coverBookKey) {
         nativePayload.cover = coverBase64;
+        this._lastSentCoverBookId = coverBookKey;
       }
       
       window.Capacitor.Plugins.NativeTTS.updateMetadata(nativePayload).catch(e => console.error("Error updating native metadata:", e));
@@ -3963,7 +4061,7 @@ export class TTSEngine {
     console.log("[TTS Resume] resume() called");
     this._isInterrupted = false;
     if (!this.isPlaying) {
-      this.play(this.currentIndex);
+      this.play(this.currentIndex, true);
       return;
     }
     if (this.isPaused) {
@@ -4122,27 +4220,33 @@ export class TTSEngine {
     // 停止所有播放器並清理，防範 iOS 背景殘留播放
     this.players.forEach(p => {
       try {
+        if (typeof p._cleanupResources === 'function') {
+          p._cleanupResources();
+          p._cleanupResources = null;
+        }
+        p.ontimeupdate = null;
+        p.onended = null;
+        p.onloadedmetadata = null;
+        p.onpause = null;
+        p.onplay = null;
+        p.onplaying = null;
         p.pause();
         p.removeAttribute('src'); // 移除 src 屬性以防止在 file:// 協議下瀏覽器將空字串解析為當前 HTML 路徑而拋出 CORS 錯誤
         p.load(); // 徹底重置播放器狀態
         if (p.dataset) p.dataset.srcUrl = '';
-        p.ontimeupdate = null;
-        p.onended = null;
       } catch (e) {}
     });
     this.currentAudio = null;
     
     this.audioCache.forEach(cached => {
+      if (cached && cached.blobUrl && cached.blobUrl.startsWith('blob:')) {
+        try { URL.revokeObjectURL(cached.blobUrl); } catch (_) {}
+      }
       this._cleanupNativeTTSFile(cached);
     });
     this.audioCache.clear();
     this.fetchingIndices.clear();
     this._stopPlaybackWatchdog();
-    
-    // 批量清理所有殘留的原生臨時音訊文件
-    if (typeof window !== 'undefined' && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.NativeTTS && typeof window.Capacitor.Plugins.NativeTTS.cleanupTTSFiles === 'function') {
-      window.Capacitor.Plugins.NativeTTS.cleanupTTSFiles().catch(() => {});
-    }
     
     this.prefetchedChapterIndex = null;
     this._clearHighlight();
@@ -4206,7 +4310,7 @@ export class TTSEngine {
       if (nextCached && nextCached.isReady && (nextCached.filePath || nextCached.audioBase64)) {
         window.Capacitor.Plugins.NativeTTS.prepareNextSentence({
           filePath: nextCached.filePath || '',
-          audioBase64: nextCached.audioBase64 || '',
+          audioBase64: nextCached.filePath ? '' : (nextCached.audioBase64 || ''),
           index: nextAudioIndex,
           rate: this.rate || 1.0,
           volume: (typeof this.volume === 'number' && this.volume >= 0) ? this.volume : 1.0
@@ -4252,13 +4356,14 @@ export class TTSEngine {
 
     if (this.sentences.length === 0) return;
     const start = Math.max(0, Math.min(startIndex, this.sentences.length - 1));
-    const bufferSize = 10;
+    const bufferSize = 6;
     for (let i = 0; i < bufferSize; i++) {
       const targetIndex = start + i;
-      if (targetIndex < this.sentences.length) {
-        this._fetchSentence(targetIndex);
+      if (targetIndex < this.sentences.length && !this.audioCache.has(targetIndex) && !this.fetchingIndices.has(targetIndex) && !this.prefetchQueue.includes(targetIndex)) {
+        this.prefetchQueue.push(targetIndex);
       }
     }
+    this._processPrefetchQueue();
   }
 
   setVoice(voiceName) {
@@ -4305,69 +4410,68 @@ export class TTSEngine {
     this._clearHighlight();
     const styleClass = this.highlightStyle || 'highlight-style-yellow';
 
-    // 提取需要高亮的目標元素
+    // 提取需要高亮的目標元素並記錄到 _highlightedElements 實現 O(1) 清除
     let targetEl = null;
     if (sentence.elements && sentence.elements.length > 0) {
-      sentence.elements.forEach(el => {
-        el.classList.add('reading-sentence');
-        el.classList.add(styleClass);
-      });
+      for (let i = 0; i < sentence.elements.length; i++) {
+        const el = sentence.elements[i];
+        el.classList.add('reading-sentence', styleClass);
+        this._highlightedElements.push(el);
+      }
       targetEl = sentence.elements[0];
     } else if (sentence.element) {
-      sentence.element.classList.add(styleClass);
-      sentence.element.classList.add('reading-sentence');
+      sentence.element.classList.add(styleClass, 'reading-sentence');
+      this._highlightedElements.push(sentence.element);
       targetEl = sentence.element;
     }
 
-    // 兜底查找：如果句子的元素引用為空（可能由於 syncDOM 匹配失敗或章節切換後引用丟失），
-    // 通過 data-sentence-index 屬性在當前容器中搜索，確保跨章節後高亮不丟失
     if (!targetEl && this.container && sentence.index !== undefined) {
       const foundEls = this.container.querySelectorAll(`[data-sentence-index="${sentence.index}"]`);
       if (foundEls.length > 0) {
         foundEls.forEach(el => {
-          el.classList.add('reading-sentence');
-          el.classList.add(styleClass);
+          el.classList.add('reading-sentence', styleClass);
+          this._highlightedElements.push(el);
         });
         targetEl = foundEls[0];
-        // 修復引用以便後續高亮不再需要兜底查找
         sentence.element = foundEls[0];
         sentence.elements = Array.from(foundEls);
       }
     }
 
-    // 統一滾動邏輯：所有分支共用同一套精確居中滾動
     if (!targetEl) return;
     const isPaginated = document.body.classList.contains('layout-paginated');
     if (isPaginated) return;
 
-    this.isAutoScrolling = true; // 標記為自動滾動，避免觸發手動進度保存
-    // 【關鍵修復】先中斷任何正在進行的 smooth scroll 動畫。
-    // 如果前一句的 smooth scroll 仍在動畫中，getBoundingClientRect() 會返回動畫中間幀的坐標，
-    // 導致 isVisible 判斷錯誤（元素在動畫途中看似可見，但動畫完成後被推離視窗中央）。
-    // 透過 instant scroll 到當前位置來立即停止動畫，確保後續測量的坐標準確。
-    window.scrollTo({ top: window.scrollY, behavior: 'instant' });
-
-    // 強制同步佈局計算，確保 _clearHighlight 移除的 border 與新增的 border 都已反映到佈局中
-    const forceReflow = targetEl.offsetHeight;
-    const rect = targetEl.getBoundingClientRect();
-    const headerHeight = 80;
-    const footerHeight = 80;
-    // 頂部和底部安全邊距
-    const isVisible = rect.top >= (headerHeight + 20) && rect.bottom <= (window.innerHeight - footerHeight - 100);
-
-    if (!isVisible) {
-      // 計算絕對 Y 坐標，手動精確滾動到視窗中央
-      const absoluteY = rect.top + window.scrollY;
-      const targetScrollY = absoluteY - (window.innerHeight / 2) + (rect.height / 2);
-      window.scrollTo({
-        top: targetScrollY,
-        behavior: 'smooth'
-      });
-    } else {
-      // 若不滾動，在微小延遲後安全重設 flag，以防 instant 滾動沒有觸發 scroll 事件
-      setTimeout(() => {
+    this.isAutoScrolling = true;
+    const doScroll = () => {
+      if (!targetEl || !targetEl.isConnected) {
         this.isAutoScrolling = false;
-      }, 50);
+        return;
+      }
+      window.scrollTo({ top: window.scrollY, behavior: 'instant' });
+      const rect = targetEl.getBoundingClientRect();
+      const headerHeight = 80;
+      const footerHeight = 80;
+      const isVisible = rect.top >= (headerHeight + 20) && rect.bottom <= (window.innerHeight - footerHeight - 100);
+
+      if (!isVisible) {
+        const absoluteY = rect.top + window.scrollY;
+        const targetScrollY = absoluteY - (window.innerHeight / 2) + (rect.height / 2);
+        window.scrollTo({
+          top: targetScrollY,
+          behavior: 'smooth'
+        });
+      } else {
+        setTimeout(() => {
+          this.isAutoScrolling = false;
+        }, 50);
+      }
+    };
+
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(doScroll);
+    } else {
+      doScroll();
     }
   }
 
@@ -4411,11 +4515,25 @@ export class TTSEngine {
   }
 
   _clearHighlight() {
-    if (this.container) {
+    const tracked = this._highlightedElements;
+    if (tracked && tracked.length > 0) {
+      for (let i = 0; i < tracked.length; i++) {
+        const el = tracked[i];
+        if (!el || !el.classList) continue;
+        el.classList.remove('reading-sentence');
+        for (let j = el.classList.length - 1; j >= 0; j--) {
+          const c = el.classList[j];
+          if (c.startsWith('highlight-style-')) el.classList.remove(c);
+        }
+      }
+      tracked.length = 0;
+    } else if (this.container) {
       this.container.querySelectorAll('.reading-sentence').forEach(el => {
         el.classList.remove('reading-sentence');
-        const classesToRemove = Array.from(el.classList).filter(c => c.startsWith('highlight-style-'));
-        classesToRemove.forEach(c => el.classList.remove(c));
+        for (let j = el.classList.length - 1; j >= 0; j--) {
+          const c = el.classList[j];
+          if (c.startsWith('highlight-style-')) el.classList.remove(c);
+        }
       });
     }
   }

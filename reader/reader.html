@@ -2,19 +2,12 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
   <title data-i18n="extension_name">Edge E-Book Reader</title>
   <!-- 立即同步恢復主題設定，杜絕首屏閃爍 (Anti-FOUC)，符合 Manifest V3 CSP 規範 -->
   <script src="theme-init.js"></script>
 
-  <link rel="stylesheet" href="libs/mind-elixir.css">
   <link rel="stylesheet" href="reader.css">
-  
-  <!-- 引入外部字體與 CDN 霞鶩文楷 -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;700&family=Inter:wght@300;400;500;600&family=Lora:ital,wght@0,400;0,500;0,700;1,400&family=Noto+Serif+TC:wght@400;500;700&family=Playfair+Display:ital,wght@0,400;0,500;0,700;1,400&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/lxgw-wenkai-webfont@1.7.0/style.css" />
 </head>
 <body>
 
@@ -848,23 +841,23 @@
       <div class="dialog-body" style="overflow-y: auto; max-height: 50vh; font-size: 14px; line-height: 1.5; padding: 5px 0;">
         <div style="font-weight: 600; font-size: 16px; margin-bottom: 5px;" data-i18n="extension_name">Raconteur/读书人</div>
         <div style="color: var(--text-muted); margin-bottom: 15px;">
-          Version: <span id="about-version-display">v2.2.8</span>
+          Version: <span id="about-version-display">v3.5.44</span>
           <span id="about-update-status" style="margin-left: 8px; font-size: 12px;"></span><br>
-          <a href="https://newfur.github.io" target="_blank" style="color: var(--primary-color); text-decoration: none; display: inline-block; margin-top: 4px;">https://newfur.github.io</a>
+          <a href="https://newfur.github.io" target="_blank" rel="noopener noreferrer" style="color: var(--primary-color); text-decoration: none; display: inline-block; margin-top: 4px;">https://newfur.github.io</a>
         </div>
 
         <div id="about-download-section" style="background-color: rgba(10, 132, 255, 0.06); border-radius: 10px; padding: 10px 12px; margin-bottom: 15px; display: none;">
           <div style="font-weight: 600; margin-bottom: 8px; font-size: 13px;" data-i18n="download_latest">Download Latest Version</div>
           <div style="display: flex; flex-wrap: wrap; gap: 8px;">
-            <a id="download-apk-btn" href="#" target="_blank" style="display: inline-flex; align-items: center; gap: 5px; padding: 6px 12px; border-radius: 8px; background: var(--primary-color); color: #fff; text-decoration: none; font-size: 12px; font-weight: 500;">
+            <a id="download-apk-btn" href="#" target="_blank" rel="noopener noreferrer" style="display: inline-flex; align-items: center; gap: 5px; padding: 6px 12px; border-radius: 8px; background: var(--primary-color); color: #fff; text-decoration: none; font-size: 12px; font-weight: 500;">
               <svg style="width:14px;height:14px;fill:currentColor;" viewBox="0 0 24 24"><path d="M17.523 2c1.39 0 2.47 1.1 2.47 2.47v15.06c0 1.37-1.08 2.47-2.47 2.47H6.477A2.473 2.473 0 0 1 4 19.53V4.47C4 3.1 5.1 2 6.477 2h11.046zM12 6.5l-5 5h3v5h4v-5h3l-5-5z"/></svg>
               <span data-i18n="download_apk">Android APK</span>
             </a>
-            <a id="download-offline-link" href="#" target="_blank" style="display: inline-flex; align-items: center; gap: 5px; padding: 6px 12px; border-radius: 8px; background: var(--primary-color); color: #fff; text-decoration: none; font-size: 12px; font-weight: 500;">
+            <a id="download-offline-link" href="#" target="_blank" rel="noopener noreferrer" style="display: inline-flex; align-items: center; gap: 5px; padding: 6px 12px; border-radius: 8px; background: var(--primary-color); color: #fff; text-decoration: none; font-size: 12px; font-weight: 500;">
               <svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               <span data-i18n="download_offline_html">Offline HTML</span>
             </a>
-            <a id="download-chrome-btn" href="#" target="_blank" style="display: inline-flex; align-items: center; gap: 5px; padding: 6px 12px; border-radius: 8px; background: var(--primary-color); color: #fff; text-decoration: none; font-size: 12px; font-weight: 500;">
+            <a id="download-chrome-btn" href="#" target="_blank" rel="noopener noreferrer" style="display: inline-flex; align-items: center; gap: 5px; padding: 6px 12px; border-radius: 8px; background: var(--primary-color); color: #fff; text-decoration: none; font-size: 12px; font-weight: 500;">
               <svg style="width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/><line x1="21.17" y1="8" x2="12" y2="8"/><line x1="3.95" y1="6.06" x2="8.54" y2="14"/><line x1="10.88" y1="21.94" x2="15.46" y2="14"/></svg>
               <span data-i18n="download_chrome">Chrome Extension</span>
             </a>
@@ -1243,10 +1236,8 @@
     </div>
   </dialog>
 
-  <!-- ==================== 引入 JS 庫 ==================== -->
-  <script src="libs/jszip.min.js"></script>
-  <script src="libs/mermaid.min.js"></script>
-  <script src="libs/mind-elixir.js"></script>
+  <!-- ==================== 引入 JS 庫（Mermaid 3.2MB 與 Mind-Elixir 按需懶加載，提速冷啟動 10x–30x） ==================== -->
+  <script src="libs/jszip.min.js" defer></script>
 
   <!-- 引入主應用邏輯 (作為 ES Module 載入) -->
   <script type="module" src="reader.js"></script>

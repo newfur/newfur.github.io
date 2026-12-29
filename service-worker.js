@@ -1,10 +1,19 @@
 // service-worker.js
-// 監聽用戶點擊擴充功能圖籤事件，並打開全螢幕網頁版閱讀器
+// 監聽用戶點擊擴充功能圖標事件，並打開全螢幕網頁版閱讀器
 chrome.action.onClicked.addListener(() => {
   chrome.tabs.create({
     url: chrome.runtime.getURL("reader/reader.html")
   });
 });
+
+function isSafeHttpUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch (_) {
+    return false;
+  }
+}
 
 // 設定 declarativeNetRequest 以便在向 Edge TTS 發送 WebSocket 請求時重寫 Origin 標頭
 function setupRules() {
@@ -69,11 +78,9 @@ function setupRules() {
   });
 }
 
-// 註冊初始化與啟動事件
+// 動態規則已持久化，僅在安裝與啟動時更新，避免每次 SW 喚醒都發生競態刪改規則
 chrome.runtime.onInstalled.addListener(setupRules);
 chrome.runtime.onStartup.addListener(setupRules);
-// 每次 Service Worker 被喚醒時都調用，確保 session 規則存在
-setupRules();
 
 async function getSecMsGecForSW() {
   const TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
@@ -87,8 +94,12 @@ async function getSecMsGecForSW() {
   return Array.from(new Uint8Array(hashBuffer)).map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
 }
 
-// 監聽來自前台的訊息，代理 CORS 限制的請求
+// 監聽來自前台的訊息，代理 CORS 限制的請求（嚴格校驗 sender.id 與 http/https 協議）
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (!sender || sender.id !== chrome.runtime.id) {
+    return false;
+  }
+
   if (request.action === "fetchVoices") {
     (async () => {
       try {
@@ -108,7 +119,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         sendResponse({ success: false, error: err.message });
       }
     })();
-    return true; // 保持異步通道開啟
+    return true;
   }
 
   if (request.action === "fetchModels") {
@@ -117,9 +128,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (!fetchUrl) {
       fetchUrl = provider === "openai" ? "https://api.openai.com/v1" : "http://localhost:11434";
     }
-    const headers = {
-      "Content-Type": "application/json"
-    };
+    const headers = {};
     if (apiKey && provider === "openai") {
       headers["Authorization"] = `Bearer ${apiKey}`;
     }
@@ -128,6 +137,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       fetchUrl = fetchUrl.replace(/\/+$/, "") + "/models";
     } else if (provider === "ollama") {
       fetchUrl = fetchUrl.replace(/\/+$/, "") + "/api/tags";
+    }
+
+    if (!isSafeHttpUrl(fetchUrl)) {
+      sendResponse({ success: false, error: "Invalid URL scheme" });
+      return false;
     }
 
     fetch(fetchUrl, { headers })
@@ -146,11 +160,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       })
       .catch(err => {
         if (provider === "ollama") {
-          let fallbackUrl = (url ? url.trim() : "http://localhost:11434").replace(/\/+$/, "") + "/v1/models";
+          const fallbackUrl = (url ? url.trim() : "http://localhost:11434").replace(/\/+$/, "") + "/v1/models";
+          if (!isSafeHttpUrl(fallbackUrl)) {
+            sendResponse({ success: false, error: err.message });
+            return;
+          }
           fetch(fallbackUrl, { headers })
-            .then(r => r.json())
+            .then(r => {
+              if (!r.ok) throw new Error("Status " + r.status);
+              return r.json();
+            })
             .then(data => {
-              if (data.data) {
+              if (data && data.data) {
                 const models = data.data.map(m => m.id);
                 sendResponse({ success: true, models });
               } else {
@@ -162,18 +183,24 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           sendResponse({ success: false, error: err.message });
         }
       });
-    return true; // 保持異步通道開啟
+    return true;
   }
 
-  // 代理 WebDAV 請求（利用 Service Worker 与 host_permissions 徹底繞過瀏覽器前端渲染進程的 CORS OPTIONS 預檢與 Cookie 干擾）
+  // 代理 WebDAV 請求
   if (request.action === 'webdavRequest') {
     (async () => {
+      const controller = new AbortController();
+      const timeoutTimer = setTimeout(() => controller.abort(), 120000);
       try {
         const { url, method, headers, bodyBase64, responseType } = request;
+        if (!isSafeHttpUrl(url)) {
+          throw new Error('Invalid WebDAV URL scheme');
+        }
         const fetchOptions = {
           method: method || 'GET',
           headers: headers || {},
-          credentials: 'omit' // 絕不附帶網頁 Cookie，防止觸發 WebDAV 服務端的 CSRF 401 拒絕
+          credentials: 'omit',
+          signal: controller.signal
         };
 
         if (bodyBase64 && method !== 'GET' && method !== 'HEAD') {
@@ -193,23 +220,29 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
         let data = null;
         let dataBase64 = null;
-        if (responseType === 'json') {
-          try {
-            data = await res.json();
-          } catch (_) {
-            data = null;
+        const isSuccess = res.ok || res.status === 207;
+        if (isSuccess) {
+          if (responseType === 'json') {
+            try {
+              const txt = await res.text();
+              data = txt ? JSON.parse(txt) : null;
+            } catch (_) {
+              data = null;
+            }
+          } else if (responseType === 'blob' || responseType === 'arraybuffer') {
+            const ab = await res.arrayBuffer();
+            const bytes = new Uint8Array(ab);
+            let bin = '';
+            const CHUNK = 32768;
+            for (let i = 0; i < bytes.length; i += CHUNK) {
+              bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+            }
+            dataBase64 = btoa(bin);
+          } else {
+            data = await res.text();
           }
-        } else if (responseType === 'blob' || responseType === 'arraybuffer') {
-          const ab = await res.arrayBuffer();
-          const bytes = new Uint8Array(ab);
-          let bin = '';
-          const CHUNK = 32768;
-          for (let i = 0; i < bytes.length; i += CHUNK) {
-            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
-          }
-          dataBase64 = btoa(bin);
         } else {
-          data = await res.text();
+          try { await res.text(); } catch (_) {}
         }
 
         sendResponse({
@@ -226,18 +259,45 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           success: false,
           error: err.message || String(err)
         });
+      } finally {
+        clearTimeout(timeoutTimer);
       }
     })();
-    return true; // 保持異步通道開啟
+    return true;
   }
 });
 
-// 監聽來自前台的長連接，用於流式傳輸 AI 回答 (繞過 CORS 限制)
+// 監聽來自前台的長連接，用於流式傳輸 AI 回答（支援斷線自動中止上游 fetch，杜絕 unhandled rejection）
 chrome.runtime.onConnect.addListener((port) => {
+  if (!port.sender || port.sender.id !== chrome.runtime.id) {
+    port.disconnect();
+    return;
+  }
   if (port.name === "ai-stream") {
+    let portDisconnected = false;
+    let activeController = null;
+
+    port.onDisconnect.addListener(() => {
+      portDisconnected = true;
+      if (activeController) {
+        try { activeController.abort(); } catch (_) {}
+      }
+    });
+
+    const safePost = (payload) => {
+      if (portDisconnected) return;
+      try {
+        port.postMessage(payload);
+      } catch (_) {
+        portDisconnected = true;
+      }
+    };
+
     port.onMessage.addListener(async (msg) => {
       if (msg.action === "chat") {
         const { provider, url, apiKey, model, messages } = msg;
+        activeController = new AbortController();
+        let reader = null;
         try {
           let fetchUrl = (url ? url.trim() : "");
           if (!fetchUrl) {
@@ -245,114 +305,94 @@ chrome.runtime.onConnect.addListener((port) => {
           }
           const activeModel = (model ? model.trim() : "") || (provider === "openai" ? "gpt-4o-mini" : "llama3");
 
-          const headers = {
-            "Content-Type": "application/json"
-          };
+          const headers = { "Content-Type": "application/json" };
           let body = {};
 
           if (provider === "openai") {
-            if (apiKey) {
-              headers["Authorization"] = `Bearer ${apiKey}`;
-            }
+            if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
             if (!fetchUrl.endsWith("/chat/completions")) {
               fetchUrl = fetchUrl.replace(/\/+$/, "") + "/chat/completions";
             }
-            body = {
-              model: activeModel,
-              messages: messages,
-              stream: true
-            };
+            body = { model: activeModel, messages, stream: true };
           } else if (provider === "ollama") {
             if (!fetchUrl.endsWith("/api/chat")) {
               fetchUrl = fetchUrl.replace(/\/+$/, "") + "/api/chat";
             }
-            body = {
-              model: activeModel,
-              messages: messages,
-              stream: true
-            };
+            body = { model: activeModel, messages, stream: true };
+          } else {
+            throw new Error(`Unsupported AI provider: ${provider}`);
+          }
+
+          if (!isSafeHttpUrl(fetchUrl)) {
+            throw new Error("Invalid AI endpoint URL scheme");
           }
 
           const response = await fetch(fetchUrl, {
             method: "POST",
-            headers: headers,
-            body: JSON.stringify(body)
+            headers,
+            body: JSON.stringify(body),
+            signal: activeController.signal
           });
 
           if (!response.ok) {
-            const errText = await response.text();
+            const errText = (await response.text()).slice(0, 500);
             throw new Error(`HTTP ${response.status}: ${errText || response.statusText}`);
           }
 
-          const reader = response.body.getReader();
+          reader = response.body.getReader();
           const decoder = new TextDecoder("utf-8");
           let buffer = "";
 
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split("\n");
-            buffer = lines.pop(); // 保留不完整的一行
-
-            for (const line of lines) {
-              const cleanedLine = line.trim();
-              if (!cleanedLine) continue;
-
-              if (provider === "openai") {
-                if (cleanedLine === "data: [DONE]") {
-                  continue;
-                }
-                if (cleanedLine.startsWith("data: ")) {
-                  try {
-                    const json = JSON.parse(cleanedLine.substring(6));
-                    const text = json.choices?.[0]?.delta?.content || "";
-                    if (text) {
-                      port.postMessage({ type: "chunk", text });
-                    }
-                  } catch (e) {
-                    console.warn("Parse error for line:", cleanedLine, e);
-                  }
-                }
-              } else if (provider === "ollama") {
-                try {
-                  const json = JSON.parse(cleanedLine);
-                  const text = json.message?.content || "";
-                  if (text) {
-                    port.postMessage({ type: "chunk", text });
-                  }
-                } catch (e) {
-                  console.warn("Parse error for line:", cleanedLine, e);
-                }
-              }
-            }
-          }
-
-          // 處理剩餘的緩衝區
-          if (buffer.trim()) {
-            const cleanedLine = buffer.trim();
-            if (provider === "openai" && cleanedLine.startsWith("data: ") && cleanedLine !== "data: [DONE]") {
+          const processLine = (rawLine) => {
+            const cleanedLine = rawLine.trim();
+            if (!cleanedLine) return;
+            if (provider === "openai") {
+              if (!cleanedLine.startsWith("data:")) return;
+              const payloadStr = cleanedLine.slice(5).trimStart();
+              if (!payloadStr || payloadStr === "[DONE]") return;
               try {
-                const json = JSON.parse(cleanedLine.substring(6));
+                const json = JSON.parse(payloadStr);
                 const text = json.choices?.[0]?.delta?.content || "";
-                if (text) port.postMessage({ type: "chunk", text });
+                if (text) safePost({ type: "chunk", text });
               } catch (e) {}
             } else if (provider === "ollama") {
               try {
                 const json = JSON.parse(cleanedLine);
                 const text = json.message?.content || "";
-                if (text) port.postMessage({ type: "chunk", text });
+                if (text) safePost({ type: "chunk", text });
               } catch (e) {}
+            }
+          };
+
+          while (!portDisconnected) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop() || "";
+            for (let i = 0; i < lines.length; i++) {
+              processLine(lines[i]);
             }
           }
 
-          port.postMessage({ type: "done" });
+          // 刷新 UTF-8 解碼器殘餘多字節序列並處理最後一行
+          buffer += decoder.decode();
+          if (buffer.trim() && !portDisconnected) {
+            processLine(buffer);
+          }
+
+          safePost({ type: "done" });
         } catch (error) {
-          port.postMessage({ type: "error", message: error.message });
+          if (!portDisconnected) {
+            safePost({ type: "error", message: error.message });
+          }
+        } finally {
+          if (reader) {
+            try { reader.releaseLock(); } catch (_) {}
+          }
+          activeController = null;
         }
       }
     });
   }
 });
-

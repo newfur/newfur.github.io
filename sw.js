@@ -1,6 +1,5 @@
-const CACHE_NAME = 'edgereader-pwa-v1';
+const CACHE_NAME = 'edgereader-pwa-v2';
 const ASSETS = [
-  '/',
   '/index.html',
   '/manifest.webmanifest',
   '/icons/icon16.png',
@@ -13,9 +12,9 @@ const ASSETS = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(ASSETS).catch(err => {
-        console.warn('[PWA sw] Asset caching warning:', err);
-      });
+      return Promise.allSettled(
+        ASSETS.map((asset) => cache.add(asset).catch(() => {}))
+      );
     }).then(() => self.skipWaiting())
   );
 });
@@ -28,6 +27,7 @@ self.addEventListener('activate', (event) => {
           if (cacheName !== CACHE_NAME) {
             return caches.delete(cacheName);
           }
+          return null;
         })
       );
     }).then(() => self.clients.claim())
@@ -35,32 +35,34 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Skip non-GET and local API proxy requests
-  if (event.request.method !== 'GET' || event.request.url.includes('/api/')) {
+  // 僅攔截同源 GET 靜態資源；絕不攔截跨源 WebDAV、GitHub 更新、AI API 或本地 /api/ 代理！
+  if (event.request.method !== 'GET') return;
+  let reqUrl;
+  try {
+    reqUrl = new URL(event.request.url);
+  } catch (_) {
     return;
   }
-  
+  if (reqUrl.origin !== self.location.origin || reqUrl.pathname.startsWith('/api/')) {
+    return;
+  }
+
   event.respondWith(
     caches.match(event.request).then((cachedResponse) => {
-      if (cachedResponse) {
-        // Background fetch to update cache in the background (stale-while-revalidate style)
-        fetch(event.request).then((response) => {
-          if (response.status === 200) {
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, response));
-          }
-        }).catch(() => {});
-        return cachedResponse;
-      }
-      return fetch(event.request).then((response) => {
-        if (!response || response.status !== 200 || response.type !== 'basic') {
-          return response;
+      const networkFetch = fetch(event.request).then((response) => {
+        if (response && response.status === 200 && response.type === 'basic') {
+          const responseToCache = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, responseToCache)).catch(() => {});
         }
-        const responseToCache = response.clone();
-        caches.open(CACHE_NAME).then((cache) => {
-          cache.put(event.request, responseToCache);
-        });
         return response;
       });
+
+      if (cachedResponse) {
+        event.waitUntil(networkFetch.catch(() => {}));
+        return cachedResponse;
+      }
+
+      return networkFetch.catch(() => new Response('Offline', { status: 503 }));
     })
   );
 });
