@@ -2288,6 +2288,78 @@ function initUIEventBindings() {
       storageModeSelect.addEventListener('change', updateStorageModeView);
     }
 
+    const webdavSyncProgressBox = document.getElementById('webdav-sync-progress-box');
+    const webdavSyncProgressMsg = document.getElementById('webdav-sync-progress-msg');
+    const webdavSyncProgressPct = document.getElementById('webdav-sync-progress-pct');
+    const webdavSyncProgressBar = document.getElementById('webdav-sync-progress-bar');
+    const webdavSyncProgressLog = document.getElementById('webdav-sync-progress-log');
+    const globalSyncProgressToast = document.getElementById('global-sync-progress-toast');
+    const globalSyncToastMsg = document.getElementById('global-sync-toast-msg');
+    const globalSyncToastPct = document.getElementById('global-sync-toast-pct');
+    const globalSyncToastBar = document.getElementById('global-sync-toast-bar');
+    const globalSyncToastSub = document.getElementById('global-sync-toast-sub');
+    const globalSettingsDialogEl = document.getElementById('global-settings-dialog');
+
+    let lastSyncLogMsg = '';
+    let globalSyncToastHideTimer = null;
+    let isManualSyncToastActive = false;
+
+    function resetSyncProgressUI() {
+      lastSyncLogMsg = '';
+      if (webdavSyncProgressLog) webdavSyncProgressLog.textContent = '';
+      if (webdavSyncProgressBar) {
+        webdavSyncProgressBar.style.width = '0%';
+        webdavSyncProgressBar.style.background = 'var(--primary-color)';
+      }
+      if (webdavSyncProgressPct) {
+        webdavSyncProgressPct.textContent = '0%';
+        webdavSyncProgressPct.style.color = 'var(--primary-color)';
+      }
+      if (webdavSyncProgressMsg) webdavSyncProgressMsg.textContent = '准备开始同步...';
+      if (globalSyncToastBar) {
+        globalSyncToastBar.style.width = '0%';
+        globalSyncToastBar.style.background = 'var(--primary-color)';
+      }
+      if (globalSyncToastPct) {
+        globalSyncToastPct.textContent = '0%';
+        globalSyncToastPct.style.color = 'var(--primary-color)';
+      }
+      if (globalSyncToastSub) globalSyncToastSub.textContent = '';
+    }
+
+    function appendSyncLogLine(text) {
+      if (!webdavSyncProgressLog || !text || text === lastSyncLogMsg) return;
+      lastSyncLogMsg = text;
+      const line = document.createElement('div');
+      const now = new Date();
+      const ts = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+      line.textContent = `[${ts}] ${text}`;
+      webdavSyncProgressLog.appendChild(line);
+      while (webdavSyncProgressLog.children.length > 30) {
+        webdavSyncProgressLog.removeChild(webdavSyncProgressLog.firstChild);
+      }
+      webdavSyncProgressLog.scrollTop = webdavSyncProgressLog.scrollHeight;
+    }
+
+    function showGlobalSyncToast() {
+      if (!globalSyncProgressToast) return;
+      if (globalSyncToastHideTimer) {
+        clearTimeout(globalSyncToastHideTimer);
+        globalSyncToastHideTimer = null;
+      }
+      globalSyncProgressToast.style.display = 'flex';
+    }
+
+    function scheduleHideGlobalSyncToast(delayMs = 4500) {
+      if (!globalSyncProgressToast) return;
+      if (globalSyncToastHideTimer) clearTimeout(globalSyncToastHideTimer);
+      globalSyncToastHideTimer = setTimeout(() => {
+        globalSyncProgressToast.style.display = 'none';
+        isManualSyncToastActive = false;
+        globalSyncToastHideTimer = null;
+      }, delayMs);
+    }
+
     syncManager.addListener((status) => {
       if (syncHeaderBtn) {
         syncHeaderBtn.style.display = (status.storageMode === 'webdav' && syncManager.config.endpoint) ? 'inline-flex' : 'none';
@@ -2297,14 +2369,84 @@ function initUIEventBindings() {
           : baseTip;
       }
 
+      const settingsOpen = Boolean(globalSettingsDialogEl && globalSettingsDialogEl.open);
+
       if (status.state === 'syncing') {
         if (syncIconSvg) syncIconSvg.style.animation = 'spin 1s linear infinite';
-        if (syncBtnText) syncBtnText.textContent = getMsg('sync_status_syncing') || 'Syncing...';
+        const prog = status.progress || null;
+        const pct = prog ? prog.percent : 0;
+        const msg = (prog && prog.message) ? prog.message : (getMsg('sync_status_syncing') || '正在同步中...');
+        if (syncBtnText) {
+          syncBtnText.textContent = prog && pct > 0 ? `同步中 ${pct}%` : (getMsg('sync_status_syncing') || 'Syncing...');
+        }
         if (menuSyncBtn) menuSyncBtn.disabled = true;
+
+        if (webdavSyncProgressBox) {
+          webdavSyncProgressBox.style.display = 'flex';
+          if (webdavSyncProgressMsg) webdavSyncProgressMsg.textContent = msg;
+          if (webdavSyncProgressPct) {
+            webdavSyncProgressPct.textContent = `${pct}%`;
+            webdavSyncProgressPct.style.color = 'var(--primary-color)';
+          }
+          if (webdavSyncProgressBar) {
+            webdavSyncProgressBar.style.width = `${pct}%`;
+            webdavSyncProgressBar.style.background = 'var(--primary-color)';
+          }
+          appendSyncLogLine(msg);
+        }
+
+        // 若当前在书架/阅读页触发了同步（非设置弹窗内），展示悬浮实时进度条
+        if (!settingsOpen && (isManualSyncToastActive || (prog && prog.total > 0 && (prog.phase === 'upload' || prog.phase === 'download' || prog.phase === 'encrypt')))) {
+          showGlobalSyncToast();
+          if (globalSyncToastMsg) globalSyncToastMsg.textContent = msg;
+          if (globalSyncToastPct) {
+            globalSyncToastPct.textContent = `${pct}%`;
+            globalSyncToastPct.style.color = 'var(--primary-color)';
+          }
+          if (globalSyncToastBar) {
+            globalSyncToastBar.style.width = `${pct}%`;
+            globalSyncToastBar.style.background = 'var(--primary-color)';
+          }
+          if (globalSyncToastSub && prog) {
+            const counterStr = prog.total > 0 ? `进度 ${prog.current}/${prog.total}` : '';
+            const encStr = status.encryptionEnabled ? '🔒 AES-256-GCM 加密通道' : '';
+            globalSyncToastSub.textContent = [counterStr, encStr].filter(Boolean).join(' · ');
+          }
+        }
       } else if (status.state === 'success') {
         if (syncIconSvg) syncIconSvg.style.animation = '';
         if (syncBtnText) syncBtnText.textContent = getMsg('sync_status_success') || 'Synced';
         if (menuSyncBtn) menuSyncBtn.disabled = false;
+
+        const accentColor = status.hasWarnings ? '#f59e0b' : '#34c759';
+        const finalMsg = status.summary || (getMsg('sync_status_success') || '同步完成');
+        if (webdavSyncProgressBox && webdavSyncProgressBox.style.display !== 'none') {
+          if (webdavSyncProgressMsg) webdavSyncProgressMsg.textContent = status.hasWarnings ? '同步完成（部分项目失败）' : '同步已完成';
+          if (webdavSyncProgressPct) {
+            webdavSyncProgressPct.textContent = '100%';
+            webdavSyncProgressPct.style.color = accentColor;
+          }
+          if (webdavSyncProgressBar) {
+            webdavSyncProgressBar.style.width = '100%';
+            webdavSyncProgressBar.style.background = accentColor;
+          }
+          appendSyncLogLine(finalMsg);
+        }
+
+        if (globalSyncProgressToast && globalSyncProgressToast.style.display !== 'none') {
+          if (globalSyncToastMsg) globalSyncToastMsg.textContent = status.hasWarnings ? '同步完成（含失败项）' : '云端同步完成';
+          if (globalSyncToastPct) {
+            globalSyncToastPct.textContent = '100%';
+            globalSyncToastPct.style.color = accentColor;
+          }
+          if (globalSyncToastBar) {
+            globalSyncToastBar.style.width = '100%';
+            globalSyncToastBar.style.background = accentColor;
+          }
+          if (globalSyncToastSub) globalSyncToastSub.textContent = finalMsg;
+          scheduleHideGlobalSyncToast(status.hasWarnings ? 7500 : 4500);
+        }
+
         if (status.hasLocalChanges && typeof renderBookshelf === 'function') {
           renderBookshelf().catch(() => {});
         } else if (typeof updateAllBookshelfSyncBadges === 'function') {
@@ -2321,6 +2463,20 @@ function initUIEventBindings() {
         if (menuSyncBtn) {
           menuSyncBtn.disabled = false;
           menuSyncBtn.title = status.lastError || (getMsg('sync_status_error') || 'Sync Error');
+        }
+        const errText = status.lastError || (getMsg('sync_status_error') || '同步失败');
+        if (webdavSyncProgressBox && webdavSyncProgressBox.style.display !== 'none') {
+          if (webdavSyncProgressMsg) webdavSyncProgressMsg.textContent = '同步出错';
+          if (webdavSyncProgressBar) webdavSyncProgressBar.style.background = '#ff3b30';
+          if (webdavSyncProgressPct) webdavSyncProgressPct.style.color = '#ff3b30';
+          appendSyncLogLine(`❌ ${errText}`);
+        }
+        if (globalSyncProgressToast && globalSyncProgressToast.style.display !== 'none') {
+          if (globalSyncToastMsg) globalSyncToastMsg.textContent = '同步失败';
+          if (globalSyncToastBar) globalSyncToastBar.style.background = '#ff3b30';
+          if (globalSyncToastPct) globalSyncToastPct.style.color = '#ff3b30';
+          if (globalSyncToastSub) globalSyncToastSub.textContent = errText;
+          scheduleHideGlobalSyncToast(6500);
         }
         if (typeof updateAllBookshelfSyncBadges === 'function') {
           updateAllBookshelfSyncBadges();
@@ -2344,6 +2500,9 @@ function initUIEventBindings() {
         }
         return;
       }
+      isManualSyncToastActive = true;
+      resetSyncProgressUI();
+      showGlobalSyncToast();
       try {
         await syncManager.syncAll();
         await renderBookshelf();
@@ -2382,15 +2541,23 @@ function initUIEventBindings() {
           encryptionPassword
         };
         await syncManager.saveConfig(tempConfig);
+        resetSyncProgressUI();
+        if (webdavSyncProgressBox) webdavSyncProgressBox.style.display = 'flex';
+        if (webdavTestResult) webdavTestResult.style.display = 'none';
         try {
           webdavSyncNowBtn.disabled = true;
-          await syncManager.syncAll();
+          const res = await syncManager.syncAll();
           await renderBookshelf();
           if (webdavTestResult) {
             webdavTestResult.style.display = 'block';
-            webdavTestResult.style.color = '#34c759';
-            webdavTestResult.style.background = 'rgba(52, 199, 89, 0.1)';
-            webdavTestResult.textContent = getMsg('sync_status_success') || '同步完成！';
+            if (res && res.hasWarnings) {
+              webdavTestResult.style.color = '#d97706';
+              webdavTestResult.style.background = 'rgba(245, 158, 11, 0.12)';
+            } else {
+              webdavTestResult.style.color = '#34c759';
+              webdavTestResult.style.background = 'rgba(52, 199, 89, 0.1)';
+            }
+            webdavTestResult.textContent = (res && res.summary) ? res.summary : (getMsg('sync_status_success') || '同步完成！');
           }
         } catch (err) {
           if (webdavTestResult) {

@@ -486,7 +486,36 @@ function createMockWebDAVServer() {
     assert.strictEqual(migRestored.notes[0].text, '旧笔记');
     assert.strictEqual(Buffer.compare(Buffer.from(await migRestored.file.arrayBuffer()), legacyBytes), 0);
     assert.strictEqual(Buffer.compare(Buffer.from(await migRestored.cover.arrayBuffer()), legacyCover), 0);
+    // Confirm migrationComplete flag was stamped on vault.json after clean full migration
+    const migVaultHeader = JSON.parse(fileStore.get('/LegacyToVault/vault.json').content.toString('utf8'));
+    assert.strictEqual(migVaultHeader.migrationComplete, true, 'vault.json must mark migrationComplete=true after full migration');
     console.log('✅ Legacy plaintext -> encrypted vault seamless auto-migration passed!');
+
+    // 5. Real-time Progress Events, Concurrent Lock Relay & Partial Failure Reporting
+    console.log('\n5. Testing live per-book progress events, lock relay (no 0ms fake finish), and resumable vault migration...');
+    const progressEvents = [];
+    syncMig.addListener((info) => {
+      if (info.state === 'syncing' && info.progress) {
+        progressEvents.push(info.progress);
+      }
+    });
+    // Simulate a legacy vault.json created without migrationComplete=true (e.g. interrupted migration)
+    const unmigratedHeader = { ...migVaultHeader };
+    delete unmigratedHeader.migrationComplete;
+    fileStore.get('/LegacyToVault/vault.json').content = Buffer.from(JSON.stringify(unmigratedHeader));
+    // Start a silent recordsOnly sync and immediately trigger manual full sync concurrently
+    const pBg = syncMig.syncAll({ silent: true, recordsOnly: true });
+    const pManual = syncMig.syncAll();
+    const [, manualRes] = await Promise.all([pBg, pManual]);
+    assert.ok(manualRes && manualRes.success === true, 'Manual full sync must return real result instead of undefined');
+    assert.ok(manualRes.summary && manualRes.summary.includes('共 1 本书'), 'Result must include detailed summary string');
+    assert.ok(progressEvents.some(p => p.phase === 'dirs'), 'Must emit dirs progress phase');
+    assert.ok(progressEvents.some(p => p.phase === 'vault'), 'Must emit vault progress phase');
+    assert.ok(progressEvents.some(p => p.phase === 'finalize'), 'Must emit finalize progress phase');
+    assert.ok(progressEvents.some(p => p.bookTitle === '历史明文书籍'), 'Must emit per-book progress with exact book title');
+    const finalVaultHeader = JSON.parse(fileStore.get('/LegacyToVault/vault.json').content.toString('utf8'));
+    assert.strictEqual(finalVaultHeader.migrationComplete, true, 'Interrupted vault migration must resume and stamp migrationComplete=true');
+    console.log('✅ Live per-book progress events, lock relay, and resumable migration passed!');
 
     console.log('\n🎉 ALL WEBDAV END-TO-END ENCRYPTION TESTS PASSED 100%!');
   } finally {
