@@ -294,6 +294,21 @@ async function runTests() {
     console.log('✅ Independent position vs prefs conflict-free merge passed!');
   }
 
+  // ---------------------------------------------------------------
+  // 5. 静态回归防护：setTheme 绝不能在懒加载 MindElixir 未加载时抛 ReferenceError 阻断开书
+  // ---------------------------------------------------------------
+  console.log('\n5. Testing lazy-loaded MindElixir guard in setTheme()...');
+  {
+    const readerSrc = fs.readFileSync(path.join(__dirname, '../reader/reader.js'), 'utf8');
+    const setThemeIdx = readerSrc.indexOf('function setTheme(');
+    const setThemeBody = readerSrc.slice(setThemeIdx, setThemeIdx + 900);
+    assert.ok(
+      setThemeBody.includes("typeof MindElixir !== 'undefined'"),
+      'setTheme 必须检查 typeof MindElixir !== undefined，防止懒加载未就绪时开书白屏'
+    );
+    console.log('✅ Lazy-loaded MindElixir guard in setTheme() verified!');
+  }
+
   console.log('\n🎉 ALL SINGLE SOURCE OF TRUTH (SSOT) STATE TESTS PASSED 100%!');
 }
 

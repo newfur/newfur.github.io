@@ -5073,8 +5073,12 @@ async function openBook(id) {
   document.body.classList.remove('format-epub', 'format-azw3', 'format-mobi', 'format-txt', 'format-cbz', 'layout-paginated');
   document.body.classList.add(`format-${book.format}`);
 
-  // 初始化閱讀設定樣式
-  initThemeAndStyles();
+  // 初始化閱讀設定樣式（防禦保護：任何樣式異常絕不能中斷後續章節解析與渲染）
+  try {
+    initThemeAndStyles();
+  } catch (styleErr) {
+    console.error('[openBook] initThemeAndStyles error:', styleErr);
+  }
 
   // 隱藏/顯示特定的控制按鈕
   document.getElementById('sidebar-toggle').style.display = book.format === 'cbz' ? 'none' : 'inline-flex';
@@ -7716,21 +7720,23 @@ function applyThemeToDOM(theme) {
 function setTheme(theme, writeToStorage = true) {
   applyThemeToDOM(theme);
   
-  // Update active mind-elixir mindmaps to match theme
-  if (typeof activeMindElixirs !== 'undefined') {
+  // Update active mind-elixir mindmaps to match theme (MindElixir is lazy-loaded, so guard typeof MindElixir!)
+  if (typeof activeMindElixirs !== 'undefined' && activeMindElixirs.length > 0 && typeof MindElixir !== 'undefined') {
     const active = activeMindElixirs.filter(item => document.body.contains(item.container));
     activeMindElixirs.length = 0;
     activeMindElixirs.push(...active);
 
-    const isDark = theme === 'dark' || theme === 'oled';
-    const targetTheme = isDark ? MindElixir.DARK_THEME : MindElixir.THEME;
-    activeMindElixirs.forEach(({ mind }) => {
-      try {
-        mind.changeTheme(targetTheme);
-      } catch (err) {
-        console.warn('Failed to update mind-elixir theme:', err);
-      }
-    });
+    if (activeMindElixirs.length > 0) {
+      const isDark = theme === 'dark' || theme === 'oled';
+      const targetTheme = isDark ? MindElixir.DARK_THEME : MindElixir.THEME;
+      activeMindElixirs.forEach(({ mind }) => {
+        try {
+          mind.changeTheme(targetTheme);
+        } catch (err) {
+          console.warn('Failed to update mind-elixir theme:', err);
+        }
+      });
+    }
   }
 
   if (writeToStorage) {
