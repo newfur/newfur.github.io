@@ -25,16 +25,17 @@ assert.match(
   'loadChapter must track currentlyLoadedCleanHref and optimize intra-file navigation without tearing down DOM'
 );
 
-// 3. Verify buildBookSearchIndex reads raw text directly from zip and deduplicates files
+// 3. Verify BookSearchEngine reads raw text directly from zip and deduplicates files without DOMParser
+const searchEngineSource = fs.readFileSync('reader/search-engine.js', 'utf8');
 assert.match(
-  readerSource,
-  /fileHtmlCache\.has\(ch\.cleanHref\)/i,
-  'buildBookSearchIndex must cache and deduplicate HTML text by cleanHref'
+  searchEngineSource,
+  /processedCleanHrefs\.has\(ch\.cleanHref\)/i,
+  'BookSearchEngine must cache and deduplicate HTML files by cleanHref'
 );
 assert.match(
-  readerSource,
+  searchEngineSource,
   /epubBookData\.zip\.file\(ch\.cleanHref\)\.async\('string'\)/i,
-  'buildBookSearchIndex must read raw strings directly from zip without calling ch.getContent()'
+  'BookSearchEngine must read raw strings directly from zip without calling ch.getContent()'
 );
 
 // 4. Verify navigatePage boundary logic skips sibling chapters with the same cleanHref

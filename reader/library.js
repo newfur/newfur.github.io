@@ -10,7 +10,7 @@ import {
 } from './state.js';
 
 const DB_NAME = 'EdgeReaderDB_V2';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const LEGACY_DB_NAME = 'EdgeReaderDB';
 
 function generateUniqueId(prefix) {
@@ -83,6 +83,9 @@ export class BookLibrary {
         }
         if (!db.objectStoreNames.contains('book_files')) {
           db.createObjectStore('book_files', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('book_indexes')) {
+          db.createObjectStore('book_indexes', { keyPath: 'id' });
         }
       };
 
@@ -758,9 +761,14 @@ export class BookLibrary {
 
     const task = async () => {
       return new Promise((resolve, reject) => {
-        const transaction = this.db.transaction(['books', 'book_files'], 'readwrite');
+        const hasIndexStore = this.db.objectStoreNames.contains('book_indexes');
+        const storeNames = hasIndexStore ? ['books', 'book_files', 'book_indexes'] : ['books', 'book_files'];
+        const transaction = this.db.transaction(storeNames, 'readwrite');
         transaction.objectStore('books').delete(id);
         transaction.objectStore('book_files').delete(id);
+        if (hasIndexStore) {
+          transaction.objectStore('book_indexes').delete(id);
+        }
 
         transaction.oncomplete = () => resolve(true);
         transaction.onerror = () => reject(transaction.error);
@@ -816,6 +824,27 @@ export class BookLibrary {
           delTx.onerror = () => reject(delTx.error);
           delTx.onabort = () => reject(delTx.error || new Error('Orphan delete aborted'));
         }));
+      }
+
+      // 同步清理已刪除書籍殘留的二進位檢索與量化向量快取
+      if (this.db.objectStoreNames.contains('book_indexes')) {
+        const allIndexKeys = await new Promise((resolve, reject) => {
+          const tx = this.db.transaction(['book_indexes'], 'readonly');
+          const req = tx.objectStore('book_indexes').getAllKeys();
+          req.onsuccess = () => resolve(req.result || []);
+          req.onerror = () => reject(req.error);
+        });
+        const orphanedIndexIds = allIndexKeys.filter(k => !allBookKeys.has(String(k)));
+        if (orphanedIndexIds.length > 0) {
+          await this._enqueue(() => new Promise((resolve, reject) => {
+            const delTx = this.db.transaction(['book_indexes'], 'readwrite');
+            const delStore = delTx.objectStore('book_indexes');
+            for (const idxId of orphanedIndexIds) delStore.delete(idxId);
+            delTx.oncomplete = () => resolve();
+            delTx.onerror = () => reject(delTx.error);
+            delTx.onabort = () => reject(delTx.error || new Error('Orphan index delete aborted'));
+          }));
+        }
       }
       return orphanedFileIds;
     } catch (e) {
@@ -1054,12 +1083,15 @@ export class BookLibrary {
   async saveAIChat(id, chat) {
     return this._mutateBook(id, (book) => {
       if (!book.aiChats) book.aiChats = [];
-      book.aiChats.push({
+      const entry = {
         chatId: chat.chatId || generateUniqueId('chat'),
         createdAt: Date.now(),
         query: chat.query,
         reply: chat.reply
-      });
+      };
+      if (chat.scopeKey) entry.scopeKey = chat.scopeKey;
+      if (Array.isArray(chat.citations) && chat.citations.length > 0) entry.citations = chat.citations;
+      book.aiChats.push(entry);
       return book.aiChats;
     }, { touchLastRead: false });
   }
@@ -1093,5 +1125,59 @@ export class BookLibrary {
       book.chapterSummaries[index] = summary;
       return book.chapterSummaries;
     }, { touchLastRead: false });
+  }
+
+  // ==================== 獨立二進位檢索與量化向量索引快取 (book_indexes) ====================
+  // 徹底與 books 元數據分離，絕不污染書架載入速度與 WebDAV 輕量同步流量
+
+  async getBookIndex(id) {
+    if (!id) return null;
+    await this._ensureOpen();
+    if (!this.db || !this.db.objectStoreNames.contains('book_indexes')) return null;
+    return new Promise((resolve) => {
+      try {
+        const tx = this.db.transaction(['book_indexes'], 'readonly');
+        const req = tx.objectStore('book_indexes').get(id);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+        tx.onerror = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  async saveBookIndex(id, indexRecord) {
+    if (!id || !indexRecord || this._deletedBookIds.has(String(id))) return false;
+    await this._ensureOpen();
+    if (!this.db || !this.db.objectStoreNames.contains('book_indexes')) return false;
+    return new Promise((resolve) => {
+      try {
+        const tx = this.db.transaction(['book_indexes'], 'readwrite');
+        tx.objectStore('book_indexes').put({ ...indexRecord, id });
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch (_) {
+        resolve(false);
+      }
+    });
+  }
+
+  async deleteBookIndex(id) {
+    if (!id) return false;
+    await this._ensureOpen();
+    if (!this.db || !this.db.objectStoreNames.contains('book_indexes')) return false;
+    return new Promise((resolve) => {
+      try {
+        const tx = this.db.transaction(['book_indexes'], 'readwrite');
+        tx.objectStore('book_indexes').delete(id);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch (_) {
+        resolve(false);
+      }
+    });
   }
 }

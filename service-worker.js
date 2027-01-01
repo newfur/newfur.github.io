@@ -186,6 +186,58 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  // 代理 AI Embeddings 請求（無 CORS 限制）
+  if (request.action === 'embedTexts') {
+    (async () => {
+      try {
+        const { provider, url, apiKey, model, texts, dimensions } = request;
+        let baseUrl = (url ? url.trim() : '');
+        if (!baseUrl) {
+          baseUrl = provider === 'openai' ? 'https://api.openai.com/v1' : 'http://localhost:11434';
+        }
+        const headers = { 'Content-Type': 'application/json' };
+        if (apiKey && provider === 'openai') headers['Authorization'] = `Bearer ${apiKey}`;
+
+        if (provider === 'openai') {
+          let fetchUrl = baseUrl.replace(/\/+$/, '').replace(/\/chat\/completions$/i, '');
+          if (!fetchUrl.endsWith('/embeddings')) fetchUrl += '/embeddings';
+          if (!isSafeHttpUrl(fetchUrl)) throw new Error('Invalid Embedding URL scheme');
+          const body = { model, input: texts };
+          if (dimensions > 0 && /text-embedding-3/i.test(model || '')) body.dimensions = dimensions;
+          const res = await fetch(fetchUrl, { method: 'POST', headers, body: JSON.stringify(body) });
+          if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+          const json = await res.json();
+          const sorted = (json.data || []).slice().sort((a, b) => (a.index || 0) - (b.index || 0));
+          sendResponse({ success: true, vectors: sorted.map(d => d.embedding) });
+        } else {
+          const cleanBase = baseUrl.replace(/\/+$/, '').replace(/\/api\/chat$/i, '');
+          const batchUrl = `${cleanBase}/api/embed`;
+          if (!isSafeHttpUrl(batchUrl)) throw new Error('Invalid Ollama URL scheme');
+          const res = await fetch(batchUrl, { method: 'POST', headers, body: JSON.stringify({ model, input: texts }) });
+          if (res.ok) {
+            const json = await res.json();
+            if (Array.isArray(json.embeddings)) {
+              sendResponse({ success: true, vectors: json.embeddings });
+              return;
+            }
+          }
+          const singleUrl = `${cleanBase}/api/embeddings`;
+          const vectors = [];
+          for (const t of texts) {
+            const r = await fetch(singleUrl, { method: 'POST', headers, body: JSON.stringify({ model, prompt: t }) });
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            const j = await r.json();
+            vectors.push(j.embedding || []);
+          }
+          sendResponse({ success: true, vectors });
+        }
+      } catch (err) {
+        sendResponse({ success: false, error: err.message || String(err) });
+      }
+    })();
+    return true;
+  }
+
   // 代理 WebDAV 請求
   if (request.action === 'webdavRequest') {
     (async () => {

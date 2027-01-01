@@ -473,6 +473,12 @@
             <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
           </button>
         </div>
+        <div class="sidebar-search-modes" id="sidebar-search-modes" role="tablist">
+          <button type="button" class="search-mode-pill active" data-search-mode="hybrid" title="精确匹配 + 量化向量语义混合检索">智能混合</button>
+          <button type="button" class="search-mode-pill" data-search-mode="exact" title="倒排预筛毫秒级字面精确匹配（支持空格多词）">精确匹配</button>
+          <button type="button" class="search-mode-pill" data-search-mode="semantic" title="BM25+ 与 32x 量化向量混合语义检索">语义向量</button>
+        </div>
+        <div class="sidebar-search-meta" id="sidebar-search-index-stats" style="display: none;"></div>
         <div class="sidebar-search-status" id="sidebar-search-results-info" style="display: none;"></div>
         <div class="sidebar-search-loading" id="sidebar-search-loading" style="display: none;">
           <div class="search-spinner"></div>
@@ -545,11 +551,14 @@
     <div id="ai-panel" class="ai-panel panel-glass">
       <div id="ai-resize-handle" class="ai-resize-handle"></div>
       <div class="ai-panel-header">
-        <span class="ai-title">
-          <svg class="svg-icon svg-icon-sm" style="margin-right: 5px; color: var(--primary-color);" viewBox="0 0 24 24"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275Z"></path></svg>
+        <span class="ai-title" style="white-space: nowrap; flex-shrink: 0; display: inline-flex; align-items: center;">
+          <svg class="svg-icon svg-icon-sm" style="margin-right: 5px; color: var(--primary-color); flex-shrink: 0;" viewBox="0 0 24 24"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275Z"></path></svg>
           <span data-i18n="ai_assistant_title">AI Reading Assistant</span>
         </span>
-        <div style="display: flex; gap: 8px;">
+        <div style="display: flex; gap: 4px; align-items: center; flex-shrink: 0;">
+          <button id="ai-neural-embed-btn" class="btn-icon-only" title="神经向量量化增强 (可选：使用 Embedding API 构建 32x 压缩语义索引)">
+            <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"></circle><circle cx="5" cy="18" r="2.5"></circle><circle cx="19" cy="18" r="2.5"></circle><line x1="10.7" y1="7.2" x2="6.3" y2="15.8"></line><line x1="13.3" y1="7.2" x2="17.7" y2="15.8"></line><line x1="7.5" y1="18" x2="16.5" y2="18"></line></svg>
+          </button>
           <button id="deep-analysis-btn" class="btn-icon-only" data-i18n-title="ai_deep_analysis_title" title="Deep Book Analysis (一鍵分析全書)">
             <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"></path><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"></path></svg>
           </button>
@@ -842,7 +851,7 @@
       <div class="dialog-body" style="overflow-y: auto; max-height: 50vh; font-size: 14px; line-height: 1.5; padding: 5px 0;">
         <div style="font-weight: 600; font-size: 16px; margin-bottom: 5px;" data-i18n="extension_name">Raconteur/读书人</div>
         <div style="color: var(--text-muted); margin-bottom: 15px;">
-          Version: <span id="about-version-display">v3.5.49</span>
+          Version: <span id="about-version-display">v3.5.50</span>
           <span id="about-update-status" style="margin-left: 8px; font-size: 12px;"></span><br>
           <a href="https://newfur.github.io" target="_blank" rel="noopener noreferrer" style="color: var(--primary-color); text-decoration: none; display: inline-block; margin-top: 4px;">https://newfur.github.io</a>
         </div>

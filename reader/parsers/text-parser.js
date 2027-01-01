@@ -181,6 +181,7 @@ export class TextParser {
       return {
         title: range.title,
         href: `chapter-${idx + 1}`,
+        getPlainText: () => text.slice(range.start, range.end),
         getContent: () => {
           if (cachedHtml !== null) return cachedHtml;
           cachedHtml = this._renderTxtSlice(text, range.start, range.end);
@@ -244,6 +245,7 @@ export class TextParser {
       chapters.push({
         title,
         href: `chapter-${chapterIndex++}`,
+        getPlainText: () => chLines.join('\n'),
         getContent: () => {
           if (cachedHtml === null) cachedHtml = this._renderMarkdownLines(chLines);
           return cachedHtml;

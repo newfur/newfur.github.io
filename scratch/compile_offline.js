@@ -45,6 +45,8 @@ const modules = [
   'reader/parsers/comic-parser.js',
   'reader/tts.js',
   'reader/ai.js',
+  'reader/vector-engine.js',
+  'reader/search-engine.js',
   'reader/reader.js'
 ];
 
@@ -59,8 +61,9 @@ for (const modPath of modules) {
   // Strip import statements
   content = content.replace(/^import\s+[\s\S]*?\s+from\s+['"].+?['"];?/gm, '');
 
-  // Strip export prefixes
+  // Strip export prefixes and bare export { ... } re-export blocks
   content = content.replace(/\bexport\s+(class|function|async\s+function|const|let|var)\b/g, '$1');
+  content = content.replace(/^export\s*\{[\s\S]*?\};?/gm, '');
 
   combinedJs += `// ==========================================\n// Module: ${modPath}\n// ==========================================\n`;
   combinedJs += content + '\n\n';
@@ -69,7 +72,8 @@ for (const modPath of modules) {
 // Fix relative lazy-loader paths for root-hosted index.html / reader_offline.html
 combinedJs = combinedJs
   .replace(/script\.src\s*=\s*'libs\//g, "script.src = 'reader/libs/")
-  .replace(/link\.href\s*=\s*'libs\//g, "link.href = 'reader/libs/");
+  .replace(/link\.href\s*=\s*'libs\//g, "link.href = 'reader/libs/")
+  .replace(/'libs\/mind-elixir\.(css|js)'/g, "'reader/libs/mind-elixir.$1'");
 
 // 3. Read theme-init.js & jszip.min.js (Mermaid 3.2MB & Mind-Elixir 113KB are lazy-loaded on demand!)
 const themeInitJs = escapeInlineScript(fs.readFileSync(path.join(rootDir, 'reader/theme-init.js'), 'utf8'));

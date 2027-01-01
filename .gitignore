@@ -17,6 +17,8 @@ scratch/*
 !scratch/test_word_highlight.js
 !scratch/test_webdav_encryption.js
 !scratch/test_state_ssot.js
+!scratch/test_search_vector_mindmap_layout.js
+!scratch/benchmark_search_rag_vector.js
 www/
 ios/build/
 ios/build_sim/

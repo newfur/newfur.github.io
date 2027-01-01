@@ -65,13 +65,20 @@ export class AIEngine {
     this.apiKey = '';
     this.endpoint = '';
     this.model = '';
+    this.embeddingModel = '';
+    this._activeRequests = new Set();
   }
 
-  configure({ provider, apiKey, endpoint, model }) {
+  configure({ provider, apiKey, endpoint, model, embeddingModel }) {
     if (provider) this.provider = provider;
     if (apiKey !== undefined) this.apiKey = apiKey;
     if (endpoint !== undefined) this.endpoint = endpoint;
     if (model !== undefined) this.model = model;
+    if (embeddingModel !== undefined) this.embeddingModel = embeddingModel;
+  }
+
+  get isGenerating() {
+    return Boolean(this._activeController || this._activePort || this._activeRequests.size > 0);
   }
 
   abort() {
@@ -83,6 +90,10 @@ export class AIEngine {
       try { this._activePort.disconnect(); } catch (_) {}
       this._activePort = null;
     }
+    for (const ctrl of this._activeRequests) {
+      try { ctrl.abort(); } catch (_) {}
+    }
+    this._activeRequests.clear();
   }
 
   async checkAvailability() {
@@ -135,10 +146,12 @@ export class AIEngine {
   }
 
   async _chat(systemPrompt, prompt, onChunk, history = [], configOverride = null) {
-    const provider = configOverride ? configOverride.provider : this.provider;
-    const endpoint = configOverride ? configOverride.endpoint : this.endpoint;
-    const apiKey = configOverride ? configOverride.apiKey : this.apiKey;
-    const model = configOverride ? configOverride.model : this.model;
+    const provider = configOverride?.provider || this.provider;
+    const endpoint = configOverride?.endpoint !== undefined ? configOverride.endpoint : this.endpoint;
+    const apiKey = configOverride?.apiKey !== undefined ? configOverride.apiKey : this.apiKey;
+    const model = configOverride?.model !== undefined ? configOverride.model : this.model;
+    const externalSignal = configOverride?.signal || null;
+    const isParallel = Boolean(configOverride?.parallel);
 
     if (provider === 'builtin') {
       const localSession = await this._createSession(systemPrompt);
@@ -163,7 +176,7 @@ export class AIEngine {
 
     const useExtension = typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.connect;
     if (useExtension) {
-      return this._streamExtension(provider, endpoint, apiKey, model, messages, onChunk);
+      return this._streamExtension(provider, endpoint, apiKey, model, messages, onChunk, { signal: externalSignal, parallel: isParallel });
     }
 
     const isFileProtocol = typeof window !== 'undefined' && window.location.protocol === 'file:';
@@ -176,7 +189,7 @@ export class AIEngine {
       throw new Error(errMsg);
     }
 
-    return this._streamDirect(provider, endpoint, apiKey, model, messages, onChunk);
+    return this._streamDirect(provider, endpoint, apiKey, model, messages, onChunk, { signal: externalSignal, parallel: isParallel });
   }
 
   async summarize(text, onChunk) {
@@ -244,18 +257,34 @@ export class AIEngine {
     }
   }
 
-  // 透過 Extension 背景 Service Worker 流式訪問（rAF 節流 + 斷線安全收斂）
-  async _streamExtension(provider, url, apiKey, model, messages, onChunk) {
+  // 透過 Extension 背景 Service Worker 流式訪問（rAF 節流 + 並行支援 + 斷線安全收斂）
+  async _streamExtension(provider, url, apiKey, model, messages, onChunk, opts = {}) {
     return new Promise((resolve, reject) => {
       const port = chrome.runtime.connect({ name: 'ai-stream' });
-      this._activePort = port;
+      const parallel = Boolean(opts.parallel);
+      if (!parallel) this._activePort = port;
       const emitter = createThrottledChunkEmitter(onChunk);
       let fullResponse = '';
       let settled = false;
 
+      const onExternalAbort = () => {
+        finish(true, new DOMException('Aborted', 'AbortError'));
+      };
+      if (opts.signal) {
+        if (opts.signal.aborted) {
+          try { port.disconnect(); } catch (_) {}
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+
       const finish = (isError, payload) => {
         if (settled) return;
         settled = true;
+        if (opts.signal) {
+          try { opts.signal.removeEventListener('abort', onExternalAbort); } catch (_) {}
+        }
         if (this._activePort === port) this._activePort = null;
         try { port.disconnect(); } catch (_) {}
         if (isError) {
@@ -295,8 +324,8 @@ export class AIEngine {
     });
   }
 
-  // 直接 Fetch 流式訪問（rAF 批次更新 + UTF-8 尾部刷新 + AbortController + reader.releaseLock）
-  async _streamDirect(provider, url, apiKey, model, messages, onChunk) {
+  // 直接 Fetch 流式訪問（rAF 批次更新 + UTF-8 尾部刷新 + 並發獨立 AbortController + reader.releaseLock）
+  async _streamDirect(provider, url, apiKey, model, messages, onChunk, opts = {}) {
     let fetchUrl = (url ? url.trim() : '');
     if (!fetchUrl) {
       fetchUrl = provider === 'openai' ? 'https://api.openai.com/v1' : 'http://localhost:11434';
@@ -320,7 +349,23 @@ export class AIEngine {
     }
 
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    this._activeController = controller;
+    const parallel = Boolean(opts.parallel);
+    if (controller) {
+      this._activeRequests.add(controller);
+      if (!parallel) this._activeController = controller;
+    }
+    const onExternalAbort = () => {
+      if (controller) {
+        try { controller.abort(); } catch (_) {}
+      }
+    };
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        if (controller) this._activeRequests.delete(controller);
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      opts.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
 
     let reader = null;
     const emitter = createThrottledChunkEmitter(onChunk);
@@ -397,13 +442,165 @@ export class AIEngine {
 
       return fullResponse;
     } finally {
+      if (opts.signal) {
+        try { opts.signal.removeEventListener('abort', onExternalAbort); } catch (_) {}
+      }
       if (reader) {
         try { reader.releaseLock(); } catch (_) {}
+      }
+      if (controller) {
+        this._activeRequests.delete(controller);
       }
       if (this._activeController === controller) {
         this._activeController = null;
       }
     }
+  }
+
+  /**
+   * 批次生成神經網路稠密向量（支援 OpenAI /v1/embeddings、Ollama /api/embed 及 Extension 跨域代理）
+   * 支援 Matryoshka (MRL) 維度參數傳遞，自動相容各種 OpenAI-Compatible 服務商（SiliconFlow / OpenAI / DeepSeek / Ollama）
+   */
+  async embed(texts, options = {}) {
+    if (!Array.isArray(texts) || texts.length === 0) {
+      return { vectors: [], model: '' };
+    }
+    const provider = options.provider || this.provider;
+    const endpoint = options.endpoint !== undefined ? options.endpoint : this.endpoint;
+    const apiKey = options.apiKey !== undefined ? options.apiKey : this.apiKey;
+    const dimensions = options.dimensions || 0;
+
+    if (provider === 'builtin') {
+      throw new Error('Built-in Gemini Nano does not expose an embeddings endpoint. Please select an OpenAI-compatible or Ollama profile for neural embeddings (local quantized vectors already work offline).');
+    }
+
+    // 智慧推導默認 Embedding 模型（根據常見 Endpoint 自動選取最優多語種模型）
+    let embedModel = (options.model || this.embeddingModel || '').trim();
+    if (!embedModel) {
+      const epLower = (endpoint || '').toLowerCase();
+      if (provider === 'ollama') {
+        embedModel = 'nomic-embed-text';
+      } else if (epLower.includes('siliconflow')) {
+        embedModel = 'BAAI/bge-m3';
+      } else if (epLower.includes('generativelanguage.googleapis.com')) {
+        embedModel = 'text-embedding-004';
+      } else {
+        embedModel = 'text-embedding-3-small';
+      }
+    }
+
+    const useExtension = typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage;
+    if (useExtension) {
+      return new Promise((resolve, reject) => {
+        chrome.runtime.sendMessage({
+          action: 'embedTexts',
+          provider,
+          url: endpoint,
+          apiKey,
+          model: embedModel,
+          texts,
+          dimensions
+        }, (response) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+          } else if (response && response.success && Array.isArray(response.vectors)) {
+            resolve({
+              vectors: response.vectors.map(v => new Float32Array(v)),
+              model: embedModel
+            });
+          } else {
+            reject(new Error(response?.error || 'Failed to compute embeddings'));
+          }
+        });
+      });
+    }
+
+    let baseUrl = (endpoint ? endpoint.trim() : '');
+    if (!baseUrl) {
+      baseUrl = provider === 'openai' ? 'https://api.openai.com/v1' : 'http://localhost:11434';
+    }
+    const isFileProtocol = typeof window !== 'undefined' && window.location.protocol === 'file:';
+    if (isFileProtocol && !isLocalHostname(baseUrl)) {
+      throw new Error('Cannot call remote embeddings API under file:// protocol.');
+    }
+
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey && provider === 'openai') {
+      headers['Authorization'] = `Bearer ${apiKey}`;
+    }
+
+    if (provider === 'openai') {
+      // 將 /chat/completions 替換回 /embeddings，避免用戶填入完整 chat URL 時報 404
+      let fetchUrl = baseUrl.replace(/\/+$/, '').replace(/\/chat\/completions$/i, '');
+      if (!fetchUrl.endsWith('/embeddings')) fetchUrl += '/embeddings';
+
+      const body = { model: embedModel, input: texts };
+      // 僅對支援 Matryoshka dimensions 參數的 OpenAI text-embedding-3* 傳遞 dimensions
+      if (dimensions > 0 && /text-embedding-3/i.test(embedModel)) {
+        body.dimensions = dimensions;
+      }
+
+      const res = await fetch(fetchUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: options.signal
+      });
+      if (!res.ok) {
+        const errText = (await res.text()).slice(0, 300);
+        throw new Error(`Embedding HTTP ${res.status}: ${errText || res.statusText}`);
+      }
+      const json = await res.json();
+      if (!json || !Array.isArray(json.data)) {
+        throw new Error('Invalid embeddings response format');
+      }
+      // 按 index 排序保證與輸入順序嚴格一致
+      const sorted = json.data.slice().sort((a, b) => (a.index || 0) - (b.index || 0));
+      return {
+        vectors: sorted.map(item => new Float32Array(item.embedding)),
+        model: embedModel
+      };
+    }
+
+    // Ollama：優先現代批次端點 /api/embed，舊版自動降級至 /api/embeddings
+    const cleanOllamaBase = baseUrl.replace(/\/+$/, '').replace(/\/api\/chat$/i, '');
+    try {
+      const res = await fetch(`${cleanOllamaBase}/api/embed`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ model: embedModel, input: texts }),
+        signal: options.signal
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (json && Array.isArray(json.embeddings)) {
+          return {
+            vectors: json.embeddings.map(v => new Float32Array(v)),
+            model: embedModel
+          };
+        }
+      }
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+    }
+
+    // 舊版 Ollama 單條回退
+    const vectors = [];
+    for (let i = 0; i < texts.length; i++) {
+      const res = await fetch(`${cleanOllamaBase}/api/embeddings`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ model: embedModel, prompt: texts[i] }),
+        signal: options.signal
+      });
+      if (!res.ok) {
+        const errText = (await res.text()).slice(0, 300);
+        throw new Error(`Ollama Embedding HTTP ${res.status}: ${errText || res.statusText}`);
+      }
+      const json = await res.json();
+      vectors.push(new Float32Array(json.embedding || []));
+    }
+    return { vectors, model: embedModel };
   }
 
   // 測試 AI 連線配置（透傳臨時配置，絕不污染實例共享欄位）

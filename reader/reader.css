@@ -1120,17 +1120,21 @@ body:not(.layout-paginated) .reader-container {
 }
 
 /* 用戶自訂行距設定（強制覆蓋書籍內聯或內建 class 樣式） */
-#book-content {
+#book-content,
+.book-content-clone {
   --book-line-height: 1.5;
 }
 
 #book-content,
-#book-content *:not(h1):not(h2):not(h3):not(h4):not(h5):not(h6):not(code):not(pre):not(kbd):not(img):not(svg):not(image) {
+#book-content *:not(h1):not(h2):not(h3):not(h4):not(h5):not(h6):not(code):not(pre):not(kbd):not(img):not(svg):not(image),
+.book-content-clone,
+.book-content-clone *:not(h1):not(h2):not(h3):not(h4):not(h5):not(h6):not(code):not(pre):not(kbd):not(img):not(svg):not(image) {
   line-height: var(--book-line-height) !important;
 }
 
 /* 用戶自訂左右邊距優化（重設書籍內建的 left/right margin 与 padding 以確保邊距完全受閱讀器控制） */
-#book-content *:not(h1):not(h2):not(h3):not(h4):not(h5):not(h6):not(ol):not(ul):not(li):not(blockquote):not(table):not(code):not(pre):not(kbd):not(img):not(svg):not(image) {
+#book-content *:not(h1):not(h2):not(h3):not(h4):not(h5):not(h6):not(ol):not(ul):not(li):not(blockquote):not(table):not(code):not(pre):not(kbd):not(img):not(svg):not(image),
+.book-content-clone *:not(h1):not(h2):not(h3):not(h4):not(h5):not(h6):not(ol):not(ul):not(li):not(blockquote):not(table):not(code):not(pre):not(kbd):not(img):not(svg):not(image) {
   margin-left: 0 !important;
   margin-right: 0 !important;
   padding-left: 0 !important;
@@ -1177,13 +1181,21 @@ body.layout-paginated .reader-container {
   box-shadow: none !important;
 }
 
-body.layout-paginated #book-content {
+body.layout-paginated #book-content,
+body.layout-paginated .book-content-clone {
   height: 100% !important; /* 使內容高度精確貼合容器 content-box */
   padding-bottom: 0 !important; /* 多欄佈局不支援每欄底部填充，改用縮減高度方式 */
   column-fill: auto !important;
   position: relative;
   z-index: 10;
-  transition: transform 0.5s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  will-change: transform;
+  transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+
+body.layout-paginated #book-content.no-page-transition,
+body.layout-paginated .book-content-clone,
+.page-texture-slide.no-page-transition {
+  transition: none !important;
 }
 
 /* 確保分欄模式下，所有段落、標題與區塊的頂部內外邊距為 0，防止各欄首行對齊不一致 */
@@ -1204,13 +1216,24 @@ body.layout-paginated #book-content dd,
 body.layout-paginated #book-content div,
 body.layout-paginated #book-content section,
 body.layout-paginated #book-content article,
-body.layout-paginated #book-content center {
+body.layout-paginated #book-content center,
+body.layout-paginated .book-content-clone p,
+body.layout-paginated .book-content-clone blockquote,
+body.layout-paginated .book-content-clone h1,
+body.layout-paginated .book-content-clone h2,
+body.layout-paginated .book-content-clone h3,
+body.layout-paginated .book-content-clone h4,
+body.layout-paginated .book-content-clone h5,
+body.layout-paginated .book-content-clone h6,
+body.layout-paginated .book-content-clone div,
+body.layout-paginated .book-content-clone section {
   margin-top: 0 !important;
   padding-top: 0 !important;
 }
 
 /* 統一底部外邊距以維持穩定的段落與列表間距 */
-body.layout-paginated #book-content p {
+body.layout-paginated #book-content p,
+body.layout-paginated .book-content-clone p {
   margin-bottom: 1.25em !important;
 }
 
@@ -1318,8 +1341,8 @@ body.layout-paginated #book-content table {
 /* 手機或窄螢幕自適應：強制佔滿全部螢幕，單頁顯示 */
 @media (max-width: 767px) {
   body.layout-paginated .reader-container {
-    width: 100% !important;
-    max-width: 100% !important;
+    width: calc(100% - 32px) !important;
+    max-width: calc(100% - 32px) !important;
     padding-top: calc(80px + var(--sat, env(safe-area-inset-top, 0px))) !important;
     padding-bottom: calc(60px + var(--sab, env(safe-area-inset-bottom, 0px))) !important;
     padding-left: 16px !important;
@@ -2558,7 +2581,8 @@ body.theme-oled .reader-container {
   width: 100%;
   height: 100%;
   pointer-events: none;
-  transition: transform 0.5s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  will-change: transform;
+  transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1) !important;
 }
 
 /* 靜態折痕容器 */
@@ -2937,12 +2961,28 @@ html:not(:has(body.layout-paginated)):not(.transition-none)::view-transition-new
   }
 }
 
-/* 若瀏覽器支援 View Transitions，則停用 slide 模式原本的 CSS transform 變換，改由 View Transitions API 接管 */
-@supports (view-transition-name: foo) {
-  html.transition-slide body.layout-paginated #book-content,
-  html.transition-slide .page-texture-slide {
-    transition: none !important;
-  }
+/* Slide 模式改用原生 GPU Compositor transform (translate3d)，與跨章雙層無縫滑動保持完全一致的 60/120 FPS 絲滑曲線，杜絕 ViewTransition 凍結與結束跳幀 */
+.chapter-slide-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 9990;
+  pointer-events: none;
+  overflow: hidden;
+  will-change: transform;
+}
+
+.chapter-slide-outgoing {
+  position: absolute;
+  inset: 0;
+  will-change: transform;
+  transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 側邊欄或 AI 面板拖拽調整寬度時停用外層 padding 過渡，實現 60 FPS 跟手重排 */
+body.layout-resizing #reader-view,
+body.layout-resizing .reader-header,
+body.layout-resizing .nav-arrow-btn {
+  transition: none !important;
 }
 
 /* 翻頁模式與無動畫模式下，直接停用 CSS transform 動畫以利精確定位 */
@@ -5616,6 +5656,200 @@ html.transition-none .page-texture-slide {
 
 .mermaid-btn:hover {
   background-color: var(--hover-color);
+}
+
+/* ==================== 高速三模檢索、量化統計、可點擊引用與流式導圖樣式 ==================== */
+.sidebar-search-modes {
+  display: flex;
+  gap: 6px;
+  margin: 8px 0 6px;
+}
+
+.search-mode-pill {
+  flex: 1;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.18s ease;
+  font-family: var(--font-sans);
+}
+
+.search-mode-pill:hover {
+  color: var(--text-color);
+  border-color: var(--primary-color);
+}
+
+.search-mode-pill.active {
+  background: var(--primary-color);
+  color: #fff;
+  border-color: var(--primary-color);
+}
+
+.sidebar-search-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 4px 8px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  background: rgba(10, 132, 255, 0.06);
+  font-family: var(--font-sans);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.search-hit-badge {
+  display: inline-block;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-weight: 600;
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+.search-hit-badge.exact {
+  background: rgba(52, 199, 89, 0.16);
+  color: #28a745;
+}
+
+.search-hit-badge.semantic {
+  background: rgba(10, 132, 255, 0.15);
+  color: var(--primary-color);
+}
+
+/* CSS Custom Highlight API 零 DOM 改動搜尋高亮（不破壞 TTS 句子結構與排版） */
+::highlight(er-search-match) {
+  background-color: rgba(255, 235, 59, 0.42);
+  color: inherit;
+}
+
+::highlight(er-search-target) {
+  background-color: rgba(255, 159, 10, 0.65);
+  color: inherit;
+}
+
+/* AI 回答可點擊來源引用膠囊與行內引注 */
+.ai-citations-bar {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-color);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ai-citation-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: rgba(10, 132, 255, 0.1);
+  color: var(--primary-color);
+  border: 1px solid rgba(10, 132, 255, 0.22);
+  cursor: pointer;
+  max-width: 240px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 0.15s, transform 0.15s;
+}
+
+.ai-citation-chip:hover {
+  background: rgba(10, 132, 255, 0.2);
+  transform: translateY(-1px);
+}
+
+.ai-inline-citation {
+  display: inline-block;
+  padding: 0 5px;
+  margin: 0 2px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(10, 132, 255, 0.14);
+  color: var(--primary-color);
+  cursor: pointer;
+  vertical-align: baseline;
+}
+
+.ai-inline-citation:hover {
+  background: var(--primary-color);
+  color: #fff;
+}
+
+.ai-md-block > p:first-child {
+  margin-top: 0;
+}
+.ai-md-block > p:last-child {
+  margin-bottom: 0;
+}
+.ai-md-block + .ai-md-block {
+  margin-top: 8px;
+}
+
+/* AI 生成中發送按鈕切換為中止紅點樣式 */
+#ai-send-btn.ai-generating {
+  background-color: #ff3b30 !important;
+  color: #fff !important;
+}
+
+/* 思維導圖實時流式樹狀預覽 */
+.mindmap-streaming-preview {
+  background: var(--surface-color);
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin: 8px 0;
+}
+
+.mindmap-streaming-badge {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--primary-color);
+  margin-bottom: 8px;
+}
+
+.msp-tree, .msp-tree ul {
+  list-style: none;
+  margin: 4px 0;
+  padding-left: 16px;
+}
+
+.msp-tree {
+  padding-left: 0;
+}
+
+.msp-pill {
+  display: inline-block;
+  padding: 2px 9px;
+  margin: 2px 0;
+  border-radius: 999px;
+  font-size: 12px;
+  background: rgba(10, 132, 255, 0.08);
+  color: var(--text-color);
+  border: 1px solid var(--border-color);
+}
+
+.msp-root > .msp-pill {
+  background: var(--primary-color);
+  color: #fff;
+  border-color: var(--primary-color);
+  font-weight: 600;
+}
+
+.msp-branch > .msp-pill {
+  background: rgba(52, 199, 89, 0.12);
+  border-color: rgba(52, 199, 89, 0.3);
+  font-weight: 500;
 }
 
 /* Mermaid 渲染失敗時的降級代碼塊 */
