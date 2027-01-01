@@ -6,6 +6,8 @@ const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
 
+const stateCode = fs.readFileSync(path.join(__dirname, '../reader/state.js'), 'utf8')
+  .replace(/\bexport\s+(class|function|async\s+function|const|let|var)\b/g, '$1');
 const cryptoCode = fs.readFileSync(path.join(__dirname, '../reader/crypto.js'), 'utf8')
   .replace(/\bexport\s+(class|function|async\s+function|const|let|var)\b/g, '$1');
 const webdavCode = fs.readFileSync(path.join(__dirname, '../reader/webdav.js'), 'utf8')
@@ -45,6 +47,7 @@ function loadSyncModules(localStorageMock, sessionStorageMock) {
   const fn = new Function(
     'scope',
     `with (scope) {
+      ${stateCode}
       ${cryptoCode}
       ${webdavCode}
       ${syncCode}

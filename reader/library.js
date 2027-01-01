@@ -2,6 +2,13 @@
 // 基於 IndexedDB 的書庫管理模組，提供書籍儲存、刪除、歷史記錄與進度更新功能
 // V2 架構：將 1KB 的書籍元數據/進度 (books) 與 50MB+ 的檔案本體 (book_files) 徹底分離解耦
 
+import {
+  normalizeBookReadingState,
+  flattenReadingStateToProgress,
+  mergeBookReadingStates,
+  splitProgressPatch
+} from './state.js';
+
 const DB_NAME = 'EdgeReaderDB_V2';
 const DB_VERSION = 1;
 const LEGACY_DB_NAME = 'EdgeReaderDB';
@@ -432,41 +439,13 @@ export class BookLibrary {
 
     let mergedBook;
     if (existingBook) {
-      const existingPercent = Number(existingBook.progress?.percent) || 0;
-      const backupPercent = Number(backupBook.progress?.percent) || 0;
       const existingLastRead = Number(existingBook.lastReadAt) || 0;
       const backupLastRead = Number(backupBook.lastReadAt) || 0;
 
-      // 智慧進度合併（防零覆蓋：永遠不讓 0% 覆蓋已有進度，同時無條件保留並按時間戳同步單書排版設定如字號/行距/主題等）
-      const BOOK_PREF_KEYS = [
-        'theme', 'fontFamily', 'fontSize', 'lineHeight',
-        'marginWidth', 'marginWidthScroll', 'marginWidthPaginated',
-        'marginTop', 'marginBottom', 'pagePadding', 'pagesDisplayed',
-        'paperTexture', 'transitionEffect', 'layoutMode', 'ttsRate', 'ttsVoice'
-      ];
-      const existingProg = existingBook.progress || {};
-      const backupProg = backupBook.progress || {};
-      let mergedProgress = { ...existingProg };
-      if (existingPercent === 0 && backupPercent > 0) {
-        mergedProgress = { ...mergedProgress, ...backupProg };
-      } else if (existingLastRead > backupLastRead && existingPercent > 0) {
-        mergedProgress = { ...backupProg, ...existingProg };
-      } else if (backupPercent > 0) {
-        mergedProgress = { ...mergedProgress, ...backupProg };
-      } else if (existingPercent === 0 && backupLastRead >= existingLastRead) {
-        mergedProgress = { ...mergedProgress, ...backupProg };
-      }
-
-      // 單書專屬排版/語音配置獨立合併（不受 backupPercent === 0 限制，最新 lastReadAt 優先，缺失項互相補全）
-      for (const prefKey of BOOK_PREF_KEYS) {
-        const hasBackupPref = backupProg[prefKey] !== undefined && backupProg[prefKey] !== null;
-        const hasExistingPref = existingProg[prefKey] !== undefined && existingProg[prefKey] !== null;
-        if (hasBackupPref) {
-          if (backupLastRead >= existingLastRead || !hasExistingPref) {
-            mergedProgress[prefKey] = backupProg[prefKey];
-          }
-        }
-      }
+      // 統一透過單一資料源 state.js 合併：閱讀位置 (position) 防零覆寫 + 單書偏好 (prefs) 獨立時間戳仲裁
+      const stateMerge = mergeBookReadingStates(existingBook, backupBook);
+      const mergedReadingState = stateMerge.readingState;
+      const mergedProgress = stateMerge.progress;
 
       const mergedBookmarks = [...(existingBook.bookmarks || [])];
       if (Array.isArray(backupBook.bookmarks)) {
@@ -560,18 +539,24 @@ export class BookLibrary {
         cover: backupBook.cover || existingBook.cover,
         size: backupBook.size || existingBook.size,
         folder: mergedFolder,
+        readingState: mergedReadingState,
         progress: mergedProgress,
         bookmarks: mergedBookmarks,
         notes: mergedNotes,
         aiChats: mergedAIChats,
-        lastReadAt: Math.max(existingLastRead, backupLastRead),
+        lastReadAt: Math.max(existingLastRead, backupLastRead, stateMerge.lastReadAt),
         stats: mergedStats,
         bookSummary: existingBook.bookSummary || backupBook.bookSummary || '',
         chapterSummaries: { ...(existingBook.chapterSummaries || {}), ...(backupBook.chapterSummaries || {}) }
       };
     } else {
       const deletedFolders = getDeletedFoldersSet();
-      mergedBook = { ...backupBook };
+      const normalizedState = normalizeBookReadingState(backupBook);
+      mergedBook = {
+        ...backupBook,
+        readingState: normalizedState,
+        progress: flattenReadingStateToProgress(normalizedState)
+      };
       if (mergedBook.folder && deletedFolders.has(mergedBook.folder)) {
         mergedBook.folder = null;
       }
@@ -886,12 +871,41 @@ export class BookLibrary {
     });
   }
 
-  // 更新閱讀進度（僅此操作與累加閱讀時長會推進 lastReadAt）
-  async updateProgress(id, progressUpdate) {
+  // 統一更新單書狀態（同步維護結構化 readingState 與兼容扁平 progress）
+  async updateReadingState(id, stateEntry) {
     return this._mutateBook(id, (book) => {
-      book.progress = { ...book.progress, ...progressUpdate };
+      const curState = normalizeBookReadingState(book);
+      const now = Date.now();
+      const nextPos = stateEntry && stateEntry.position ? stateEntry.position : {};
+      const nextPrefs = stateEntry && stateEntry.prefs ? stateEntry.prefs : {};
+      const hasPos = Object.keys(nextPos).length > 0;
+      const hasPrefs = Object.keys(nextPrefs).length > 0;
+
+      if (hasPos) {
+        curState.position = { ...curState.position, ...nextPos };
+        curState.positionUpdatedAt = Math.max(curState.positionUpdatedAt, Number(stateEntry.positionUpdatedAt) || now);
+      }
+      if (hasPrefs) {
+        curState.prefs = { ...curState.prefs, ...nextPrefs };
+        curState.prefsUpdatedAt = Math.max(curState.prefsUpdatedAt, Number(stateEntry.prefsUpdatedAt) || now);
+      }
+
+      book.readingState = curState;
+      book.progress = flattenReadingStateToProgress(curState);
       return book.progress;
     }, { touchLastRead: true });
+  }
+
+  // 更新閱讀進度（自動拆分為 position / prefs 並同步寫入 readingState 與 progress）
+  async updateProgress(id, progressUpdate) {
+    const now = Date.now();
+    const { position, prefs } = splitProgressPatch(progressUpdate);
+    return this.updateReadingState(id, {
+      position,
+      positionUpdatedAt: Object.keys(position).length > 0 ? now : 0,
+      prefs,
+      prefsUpdatedAt: Object.keys(prefs).length > 0 ? now : 0
+    });
   }
 
   // 更新書籍封面（不修改 lastReadAt，防止打亂書架排序與破壞同步仲裁）

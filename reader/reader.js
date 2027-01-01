@@ -52,6 +52,7 @@ import { BookLibrary } from './library.js';
 import { TTSEngine, compressCoverImage } from './tts.js';
 import { AIEngine } from './ai.js';
 import { SyncManager } from './sync.js';
+import { globalPrefs, BookStateManager } from './state.js';
 import { initI18n, applyI18n, getMsg } from './i18n.js';
 
 // 解析器導入
@@ -118,13 +119,22 @@ function getCachedBlockElements(contentEl) {
 }
 import { ComicParser } from './parsers/comic-parser.js';
 
-// 全局實例
+// 全局實例（單一資料源：globalPrefs + bookStateManager）
 const library = new BookLibrary();
-const syncManager = new SyncManager(library);
+const bookStateManager = new BookStateManager(library, {
+  onFlushedBook: (bookId) => {
+    if (typeof syncManager !== 'undefined') {
+      syncManager.triggerProgressSync(bookId);
+    }
+  }
+});
+const syncManager = new SyncManager(library, { bookStateManager });
 const tts = new TTSEngine();
 if (typeof window !== 'undefined') {
   window.tts = tts;
   window.library = library;
+  window.bookStateManager = bookStateManager;
+  window.globalPrefs = globalPrefs;
   window.syncManager = syncManager;
 }
 const ai = new AIEngine();
@@ -153,12 +163,6 @@ let currentTTSLanguage = 'auto';
 let ttsDefaultVoice = '';
 let ttsVoicePrefs = {};
 let ttsLastVoice = '';
-
-function markGlobalSettingsUpdated() {
-  try {
-    localStorage.setItem('edgereader_settings_updated_at', String(Date.now()));
-  } catch (_) {}
-}
 
 function normalizeTTSLangPrefix(value) {
   const code = (value || '').toLowerCase().replace('_', '-');
@@ -559,15 +563,8 @@ function initUIEventBindings() {
       if (selectedBookIds.size === 0) return;
       if (confirm(`確定要刪除選中的 ${selectedBookIds.size} 本書籍嗎？`)) {
         for (const bookId of selectedBookIds) {
-          if (pendingIndexedDBUpdates.has(bookId)) {
-            pendingIndexedDBUpdates.delete(bookId);
-          }
-          if (saveTimeout && currentBook && currentBook.id === bookId) {
-            clearTimeout(saveTimeout);
-            saveTimeout = null;
-          }
           try {
-            localStorage.removeItem(`edgereader_progress_${bookId}`);
+            bookStateManager.discardBook(bookId);
           } catch (_) {}
           bookCoverCache.delete(bookId);
 
@@ -898,12 +895,12 @@ function initUIEventBindings() {
   // 封面大小調整
   const coverSizeSlider = document.getElementById('cover-size-slider');
   if (coverSizeSlider) {
-    const savedWidth = localStorage.getItem('coverWidth') || '180';
+    const savedWidth = globalPrefs.get('coverWidth', '180');
     coverSizeSlider.value = savedWidth;
     coverSizeSlider.addEventListener('input', (e) => {
       const val = e.target.value;
       document.documentElement.style.setProperty('--cover-width', `${val}px`);
-      localStorage.setItem('coverWidth', val);
+      globalPrefs.set('coverWidth', val);
     });
   }
 
@@ -1144,10 +1141,8 @@ function initUIEventBindings() {
 
       updateTTSConfigFieldsVisibility(provider);
       tts.configure({ provider });
-      chrome.storage.local.set({ ttsProvider: provider }, () => {
-        markGlobalSettingsUpdated();
-        initTTSPanelVoices();
-      });
+      globalPrefs.set('ttsProvider', provider);
+      initTTSPanelVoices();
     });
   }
 
@@ -1410,6 +1405,11 @@ function initUIEventBindings() {
         });
       }
 
+      globalPrefs.setMany({
+        ttsProvider,
+        ttsLanguage,
+        ttsDefaultVoice: ttsVoice
+      });
       chrome.storage.local.set({ 
         aiProfiles: aiProfilesList,
         activeAIProfileId: activeAIProfileId,
@@ -1420,7 +1420,6 @@ function initUIEventBindings() {
         ttsLanguage: ttsLanguage,
         ttsDefaultVoice: ttsVoice
       }, () => {
-        markGlobalSettingsUpdated();
         updateAIButtonsVisibility();
         initTTSPanelVoices();
         // 顯示已保存的反饋狀態
@@ -1617,6 +1616,7 @@ function initUIEventBindings() {
         aiPromptsTemplatesList.push(newItem);
       }
       
+      globalPrefs.set('aiPromptsTemplates', aiPromptsTemplatesList);
       chrome.storage.local.set({ aiPromptsTemplates: aiPromptsTemplatesList }, () => {
         initAISuggestions();
         aiPromptDialog.close();
@@ -1636,6 +1636,7 @@ function initUIEventBindings() {
         const confirmMsg = getMsg('confirm_delete_prompt') || 'Are you sure you want to delete this prompt template?';
         if (confirm(confirmMsg)) {
           aiPromptsTemplatesList.splice(currentEditingPromptIndex, 1);
+          globalPrefs.set('aiPromptsTemplates', aiPromptsTemplatesList);
           chrome.storage.local.set({ aiPromptsTemplates: aiPromptsTemplatesList }, () => {
             initAISuggestions();
             if (aiPromptDialog) aiPromptDialog.close();
@@ -1708,10 +1709,7 @@ function initUIEventBindings() {
       let savedIndex = 0;
       let isAbsolute = false;
       if (currentBook) {
-        const localProg = getNewerLocalProgress(currentBook);
-        if (localProg) {
-          currentBook.progress = { ...currentBook.progress, ...localProg };
-        }
+        bookStateManager.hydrateBook(currentBook, { autoFlushRecovered: false });
       }
       if (currentBook && currentBook.progress) {
         const savedTTSChapter = currentBook.progress.ttsChapterIndex;
@@ -1761,8 +1759,7 @@ function initUIEventBindings() {
     if (!Number.isFinite(val)) return;
     document.getElementById('tts-speed-val').textContent = `${val.toFixed(1)}x`;
     tts.setRate(val);
-    chrome.storage.local.set({ ttsRate: val });
-    markGlobalSettingsUpdated();
+    globalPrefs.set('ttsRate', val);
     if (currentBook) {
       saveProgressDebounced({ ttsRate: val });
     }
@@ -1779,13 +1776,12 @@ function initUIEventBindings() {
         ? selectedVoiceObj.lang
         : (currentBookDetectedLanguage || 'zh');
       const langPrefix = normalizeTTSLangPrefix(voiceLang);
-      ttsVoicePrefs = { ...(ttsVoicePrefs || {}), [langPrefix]: voiceName };
+      ttsVoicePrefs = { ...(globalPrefs.get('ttsVoicePrefs', {}) || {}), [langPrefix]: voiceName };
       if (currentBookDetectedLanguage) {
         ttsVoicePrefs[normalizeTTSLangPrefix(currentBookDetectedLanguage)] = voiceName;
       }
       ttsLastVoice = voiceName;
-      chrome.storage.local.set({ ttsVoicePrefs, ttsLastVoice });
-      markGlobalSettingsUpdated();
+      globalPrefs.setMany({ ttsVoicePrefs, ttsLastVoice });
     }
     if (currentBook) {
       saveProgressDebounced({ ttsVoice: voiceName });
@@ -1801,8 +1797,7 @@ function initUIEventBindings() {
       } else {
         filterEdgeBtn.classList.remove('active');
       }
-      chrome.storage.local.set({ ttsOnlyEdge: ttsOnlyEdge });
-      markGlobalSettingsUpdated();
+      globalPrefs.set('ttsOnlyEdge', ttsOnlyEdge);
       
       const savedSelectedValue = document.getElementById('tts-voice-select').value;
       initTTSPanelVoices(currentBook ? (currentBook.file?.name || currentBook.title || '') : '');
@@ -1948,12 +1943,8 @@ function initUIEventBindings() {
           ttsActiveSentenceIndex: relativeIdx,
           ttsChapterIndex: sentenceChapter
         };
-        // 1. 同步即時寫入 localStorage（微秒級完成，保證即使被殺也不丟失進度）
-        saveProgressToLocalStorage(currentBook.id, progressUpdate);
-        currentBook.progress = { ...currentBook.progress, ...progressUpdate };
-
-        // 2. 防抖寫入 IndexedDB（每 4 秒最多寫入一次），避免對大書 (如 50MB+) 頻繁序列化導致記憶體爆發或事務中斷
-        scheduleDebouncedIndexedDBProgress(currentBook.id, progressUpdate);
+        // 透過單一資料源即時記錄 TTS 句子位置（寫入臨時 WAL 並排隊落盤 IndexedDB）
+        bookStateManager.update(currentBook, progressUpdate, { immediate: true });
       }
     }
 
@@ -2242,7 +2233,7 @@ function initUIEventBindings() {
         const val = e.target.value;
         if (globalCoverWidthVal) globalCoverWidthVal.textContent = `${val}px`;
         document.documentElement.style.setProperty('--cover-width', `${val}px`);
-        localStorage.setItem('coverWidth', val);
+        globalPrefs.set('coverWidth', val);
       });
     }
 
@@ -4264,18 +4255,9 @@ async function repairMissingBookCover(book, coverContainer) {
 async function deleteBookHandler(id) {
   if (!id) return;
   if (confirm(getMsg('confirm_delete_book'))) {
-    // 1. 清理防抖寫入隊列中該書籍的未決更新，防止後續定時器將已刪除書籍寫回數據庫
-    if (pendingIndexedDBUpdates.has(id)) {
-      pendingIndexedDBUpdates.delete(id);
-    }
-    if (saveTimeout && currentBook && currentBook.id === id) {
-      clearTimeout(saveTimeout);
-      saveTimeout = null;
-    }
-
-    // 2. 清理 localStorage 進度記錄與封面快取
+    // 1. 透過單一資料源 BookStateManager 清理該書籍的所有未提交緩衝與 WAL 快照，防止後續寫回數據庫
     try {
-      localStorage.removeItem(`edgereader_progress_${id}`);
+      bookStateManager.discardBook(id);
     } catch (_) {}
     bookCoverCache.delete(id);
 
@@ -5038,11 +5020,8 @@ async function openBook(id) {
     });
   }
 
-  // 檢查 localStorage 中是否有更新的即時進度（僅當 localStorage 時間戳新於 IndexedDB 時才覆蓋，避免舊緩存蓋掉剛同步回來的雲端排版/進度）
-  const localProg = getNewerLocalProgress(book);
-  if (localProg) {
-    book.progress = { ...book.progress, ...localProg };
-  }
+  // 透過單一資料源 BookStateManager 還原書籍狀態（若上次崩潰有未落盤的 WAL 快照會自動補回並寫入主庫）
+  bookStateManager.hydrateBook(book);
 
   // 優先使用 TTS 朗讀章節位置（如果比視覺進度更新），確保重新打開書籍時定位到最近朗讀的位置
   const visualChapter = book.progress?.chapterIndex || 0;
@@ -5230,10 +5209,6 @@ async function closeCurrentBook(triggerBack = true) {
   }
 
   // 清理所有殘留定時器、解析器資源與佈局緩存，徹底消除關書後內存與定時器洩漏
-  if (saveTimeout) { clearTimeout(saveTimeout); saveTimeout = null; }
-  pendingDebouncedBookId = null;
-  pendingDebouncedUpdateObj = null;
-  pendingDebouncedUpdateFn = null;
   if (window.ttsAutoScrollTimeout) { clearTimeout(window.ttsAutoScrollTimeout); window.ttsAutoScrollTimeout = null; }
   if (pendingGoToLastPageTimeout) { clearTimeout(pendingGoToLastPageTimeout); pendingGoToLastPageTimeout = null; }
   if (activeSearchPollInterval) { clearInterval(activeSearchPollInterval); activeSearchPollInterval = null; }
@@ -5944,10 +5919,8 @@ async function loadChapter(index, goToLastPage = false, restoreProgress = false,
         if (currentBook.progress?.ttsActiveSentenceIndex !== undefined) {
           progressUpdate.ttsActiveSentenceIndex = currentBook.progress.ttsActiveSentenceIndex;
         }
-        currentBook.progress = { ...currentBook.progress, ...progressUpdate };
-        saveProgressToLocalStorage(currentBook.id, progressUpdate);
+        bookStateManager.update(currentBook, progressUpdate, { immediate: true });
         updateReaderTitle();
-        scheduleDebouncedIndexedDBProgress(currentBook.id, progressUpdate);
       }
 
       if (!fromPopState && currentBook && (!history.state || history.state.chapterIndex !== finalIdx)) {
@@ -6347,10 +6320,8 @@ async function loadChapter(index, goToLastPage = false, restoreProgress = false,
       if (currentBook.progress?.ttsActiveSentenceIndex !== undefined) {
         progressUpdate.ttsActiveSentenceIndex = currentBook.progress.ttsActiveSentenceIndex;
       }
-      currentBook.progress = { ...currentBook.progress, ...progressUpdate };
-      saveProgressToLocalStorage(currentBook.id, progressUpdate);
+      bookStateManager.update(currentBook, progressUpdate, { immediate: true });
       updateReaderTitle();
-      scheduleDebouncedIndexedDBProgress(currentBook.id, progressUpdate);
     }
 
     return waitForStylesheets(contentEl).then(() => {
@@ -7114,153 +7085,17 @@ function navigatePage(direction) {
   }
 }
 
-// 防抖保存進度
-// 本地高速進度持久化（基於 localStorage，0ms 無鎖即時同步寫入，免疫崩潰與後台被殺）
-function saveProgressToLocalStorage(bookId, progressUpdate) {
-  if (!bookId || !progressUpdate) return;
-  try {
-    const key = `edgereader_progress_${bookId}`;
-    let existing = {};
-    try {
-      const raw = localStorage.getItem(key);
-      if (raw) existing = JSON.parse(raw);
-    } catch (e) {}
-    const merged = {
-      ...existing,
-      ...progressUpdate,
-      lastUpdated: Date.now()
-    };
-    localStorage.setItem(key, JSON.stringify(merged));
-  } catch (e) {
-    console.warn('[Progress] localStorage save failed:', e);
-  }
-}
-
-function getProgressFromLocalStorage(bookId) {
-  if (!bookId) return null;
-  try {
-    const raw = localStorage.getItem(`edgereader_progress_${bookId}`);
-    if (raw) return JSON.parse(raw);
-  } catch (e) {}
-  return null;
-}
-
-// 僅當 localStorage 中的即時進度比 IndexedDB 更新（例如閃退或防抖尚未落盤），或 IndexedDB 尚無進度時才返回
-function getNewerLocalProgress(book) {
-  if (!book || !book.id) return null;
-  const localProg = getProgressFromLocalStorage(book.id);
-  if (!localProg || typeof localProg !== 'object') return null;
-  const localTs = Number(localProg.lastUpdated || localProg.updatedAt) || 0;
-  const dbTs = Number(book.lastReadAt) || 0;
-  if (!book.progress || (localTs > 0 && localTs > dbTs)) {
-    return localProg;
-  }
-  return null;
-}
-
-let debouncedIndexedDBTimeout = null;
-let pendingIndexedDBUpdates = new Map();
-
-function scheduleDebouncedIndexedDBProgress(bookId, progressUpdate) {
-  if (!bookId || !progressUpdate) return;
-  const current = pendingIndexedDBUpdates.get(bookId) || {};
-  pendingIndexedDBUpdates.set(bookId, { ...current, ...progressUpdate });
-
-  if (debouncedIndexedDBTimeout) return;
-  debouncedIndexedDBTimeout = setTimeout(async () => {
-    debouncedIndexedDBTimeout = null;
-    await flushDebouncedIndexedDBProgress();
-  }, 4000); // 4秒防抖寫入 IndexedDB，避免大書 (如 50MB+) 頻繁序列化導致記憶體爆發
-}
-
+// ==================== 統一書籍閱讀狀態寫入橋接 (委託給 BookStateManager 單一資料源) ====================
 async function flushDebouncedIndexedDBProgress() {
-  // 先將 1 秒防抖佇列中尚未提交的字號/行距/進度變更合併進待寫佇列，絕不丟失
-  commitPendingDebouncedProgress();
-  if (debouncedIndexedDBTimeout) {
-    clearTimeout(debouncedIndexedDBTimeout);
-    debouncedIndexedDBTimeout = null;
-  }
-  if (pendingIndexedDBUpdates.size === 0) return;
-  const entries = Array.from(pendingIndexedDBUpdates.entries());
-  pendingIndexedDBUpdates.clear();
-
-  for (const [bookId, update] of entries) {
-    try {
-      await library.updateProgress(bookId, update);
-      if (typeof syncManager !== 'undefined') {
-        syncManager.triggerProgressSync(bookId);
-      }
-    } catch (e) {
-      console.warn('[Progress] flushDebouncedIndexedDBProgress failed for', bookId, e);
-    }
-  }
-}
-
-let saveTimeout = null;
-let pendingDebouncedBookId = null;
-let pendingDebouncedUpdateObj = null;
-let pendingDebouncedUpdateFn = null;
-
-function commitPendingDebouncedProgress() {
-  if (saveTimeout) {
-    clearTimeout(saveTimeout);
-    saveTimeout = null;
-  }
-  const bookId = pendingDebouncedBookId;
-  const pendingObj = pendingDebouncedUpdateObj;
-  const pendingFn = pendingDebouncedUpdateFn;
-  pendingDebouncedBookId = null;
-  pendingDebouncedUpdateObj = null;
-  pendingDebouncedUpdateFn = null;
-
-  if (!bookId) return;
-  try {
-    let fnUpdate = null;
-    if (typeof pendingFn === 'function' && currentBook && currentBook.id === bookId) {
-      fnUpdate = pendingFn();
-    }
-    const merged = {
-      ...(pendingObj || {}),
-      ...(fnUpdate && typeof fnUpdate === 'object' ? fnUpdate : {})
-    };
-    if (Object.keys(merged).length === 0) return;
-    saveProgressToLocalStorage(bookId, merged);
-    scheduleDebouncedIndexedDBProgress(bookId, merged);
-    if (currentBook && currentBook.id === bookId) {
-      currentBook.progress = { ...currentBook.progress, ...merged };
-    }
-  } catch (e) {
-    console.warn('[Progress] Commit debounced save failed:', e);
-  }
+  await bookStateManager.flush();
 }
 
 function saveProgressDebounced(updateOrFn) {
-  const capturedBookId = currentBook ? currentBook.id : null;
-  if (!capturedBookId) return;
-
-  // 若切換了書籍，先把前一本書待合併的設定/進度立即提交，防止跨書丟失
-  if (pendingDebouncedBookId && pendingDebouncedBookId !== capturedBookId) {
-    commitPendingDebouncedProgress();
-  }
-  pendingDebouncedBookId = capturedBookId;
-
-  if (typeof updateOrFn === 'function') {
-    pendingDebouncedUpdateFn = updateOrFn;
-  } else if (updateOrFn && typeof updateOrFn === 'object') {
-    // 累積合併所有鍵（例如 fontSize + lineHeight + 翻頁/滾動位置），防止後續呼叫覆蓋前一次修改！
-    pendingDebouncedUpdateObj = { ...(pendingDebouncedUpdateObj || {}), ...updateOrFn };
-    if (currentBook && currentBook.id === capturedBookId) {
-      currentBook.progress = { ...currentBook.progress, ...updateOrFn };
-    }
-  }
-
-  if (saveTimeout) clearTimeout(saveTimeout);
-  saveTimeout = setTimeout(() => {
-    commitPendingDebouncedProgress();
-  }, 1000);
+  if (!currentBook) return;
+  bookStateManager.update(currentBook, updateOrFn);
 }
 
-// 立即保存 TTS 進度（即時寫入 localStorage + 排隊防抖寫入 IndexedDB）
+// 立即保存 TTS 進度（統一委託 BookStateManager 寫入臨時 WAL 並排隊落盤 IndexedDB）
 // 優先使用 currentlyPlayingIndex（實際正在播放的句子），而非 currentIndex（指向下一句的指標）
 function saveTTSProgressImmediately() {
   if (currentBook) {
@@ -7285,68 +7120,60 @@ function saveTTSProgressImmediately() {
     // 使用句子自身的 chapterIndex（精確到子章節），避免 currentChapterIndex 與實際播放位置不一致
     const sentenceChapter = sentence.chapterIndex !== undefined ? sentence.chapterIndex : targetChapter;
     
-    const progressUpdate = {
+    bookStateManager.update(currentBook, {
       ttsActiveSentenceIndex: relativeIdx,
       ttsChapterIndex: sentenceChapter
-    };
-    
-    saveProgressToLocalStorage(currentBook.id, progressUpdate);
-    currentBook.progress = { ...currentBook.progress, ...progressUpdate };
-    scheduleDebouncedIndexedDBProgress(currentBook.id, progressUpdate);
+    }, { immediate: true });
   }
 }
 
-// 頁面關閉時的強制立即保存
+// 頁面關閉時的強制立即保存（透過 BookStateManager 合併所有未提交的字號/行距/語音與最新位置，一次落盤並清 WAL）
 async function forceSaveCurrentProgress() {
   if (currentBook && !isSavingProgress) {
-    // 先把防抖佇列中已累積的字號/行距/主題等變更合併提交，切勿直接丟棄！
-    commitPendingDebouncedProgress();
-    
     isSavingProgress = true;
-    const update = {};
-    
-    if (currentBook.format === 'cbz') {
-      update.comicImageIndex = currentBook.progress?.comicImageIndex || 0;
-      const totalPages = comicParserInstance ? comicParserInstance.pages.length : 1;
-      update.percent = ((update.comicImageIndex + 1) / totalPages) * 100;
-    } else {
-      update.chapterIndex = currentChapterIndex;
-      update.elementIndex = getTopVisibleElementIndex();
-      update.scrollTop = window.scrollY;
+    try {
+      const update = {};
       
-      // 優先使用「正在播放」的索引，避免 currentIndex 已指向下一句
-      let targetSentence = tts.currentlyPlayingIndex >= 0 ? tts.currentlyPlayingIndex : tts.currentIndex;
-      const maxIdx = tts.sentences.length > 0 ? tts.sentences.length - 1 : 0;
-      
-      if (tts.sentences.length > 0) {
-        if (targetSentence >= tts.sentences.length) {
-          targetSentence = maxIdx;
-        } else {
-          targetSentence = Math.max(0, Math.min(targetSentence, maxIdx));
+      if (currentBook.format === 'cbz') {
+        update.comicImageIndex = currentBook.progress?.comicImageIndex || 0;
+        const totalPages = comicParserInstance ? comicParserInstance.pages.length : 1;
+        update.percent = ((update.comicImageIndex + 1) / totalPages) * 100;
+      } else {
+        update.chapterIndex = currentChapterIndex;
+        update.elementIndex = getTopVisibleElementIndex();
+        update.scrollTop = window.scrollY;
+        
+        // 優先使用「正在播放」的索引，避免 currentIndex 已指向下一句
+        let targetSentence = tts.currentlyPlayingIndex >= 0 ? tts.currentlyPlayingIndex : tts.currentIndex;
+        const maxIdx = tts.sentences.length > 0 ? tts.sentences.length - 1 : 0;
+        
+        if (tts.sentences.length > 0) {
+          if (targetSentence >= tts.sentences.length) {
+            targetSentence = maxIdx;
+          } else {
+            targetSentence = Math.max(0, Math.min(targetSentence, maxIdx));
+          }
+          
+          const sentence = tts.sentences[targetSentence];
+          if (sentence) {
+            const relativeIdx = sentence.relativeIndex !== undefined ? sentence.relativeIndex : targetSentence;
+            const sentenceChapter = sentence.chapterIndex !== undefined ? sentence.chapterIndex : currentChapterIndex;
+            update.ttsActiveSentenceIndex = relativeIdx;
+            update.ttsChapterIndex = sentenceChapter;
+          }
         }
         
-        const sentence = tts.sentences[targetSentence];
-        if (sentence) {
-          const relativeIdx = sentence.relativeIndex !== undefined ? sentence.relativeIndex : targetSentence;
-          const sentenceChapter = sentence.chapterIndex !== undefined ? sentence.chapterIndex : currentChapterIndex;
-          update.ttsActiveSentenceIndex = relativeIdx;
-          update.ttsChapterIndex = sentenceChapter;
+        if (document.body.classList.contains('layout-paginated')) {
+          update.currentPageIndex = currentPageIndex;
         }
+        update.percent = calculateCurrentProgressPercent();
       }
       
-      if (document.body.classList.contains('layout-paginated')) {
-        update.currentPageIndex = currentPageIndex;
-      }
-      update.percent = calculateCurrentProgressPercent();
+      bookStateManager.update(currentBook, update, { immediate: true });
+      await bookStateManager.flush(currentBook.id);
+    } finally {
+      isSavingProgress = false;
     }
-    
-    saveProgressToLocalStorage(currentBook.id, update);
-    await flushDebouncedIndexedDBProgress();
-    await library.updateProgress(currentBook.id, update);
-    if (typeof syncManager !== 'undefined') {
-      syncManager.triggerProgressSync(currentBook.id);
-    }
-    isSavingProgress = false;
   }
 }
 
@@ -7685,20 +7512,17 @@ function updateAIConfigFieldsVisibility(provider) {
 }
 
 async function initTTSSettings() {
+  await globalPrefs.load();
   return new Promise((resolve) => {
-    chrome.storage.local.get(['ttsProvider', 'ttsApiKey', 'ttsEndpoint', 'ttsModel', 'ttsLanguage', 'ttsDefaultVoice', 'ttsVoicePrefs', 'ttsLastVoice'], async (res) => {
-      const provider = res.ttsProvider || 'edge';
+    chrome.storage.local.get(['ttsApiKey', 'ttsEndpoint', 'ttsModel'], async (res) => {
+      const provider = globalPrefs.get('ttsProvider', 'edge');
       const apiKey = res.ttsApiKey || '';
       const endpoint = res.ttsEndpoint || '';
       const model = res.ttsModel || 'tts-1';
-      currentTTSLanguage = res.ttsLanguage || 'auto';
-      ttsDefaultVoice = res.ttsDefaultVoice || '';
-      if (res.ttsVoicePrefs && typeof res.ttsVoicePrefs === 'object') {
-        ttsVoicePrefs = { ...res.ttsVoicePrefs };
-      }
-      if (typeof res.ttsLastVoice === 'string') {
-        ttsLastVoice = res.ttsLastVoice;
-      }
+      currentTTSLanguage = globalPrefs.get('ttsLanguage', 'auto');
+      ttsDefaultVoice = globalPrefs.get('ttsDefaultVoice', '');
+      ttsVoicePrefs = { ...(globalPrefs.get('ttsVoicePrefs', {}) || {}) };
+      ttsLastVoice = globalPrefs.get('ttsLastVoice', '');
 
       // 配置 TTS 引擎
       tts.configure({ provider, apiKey, endpoint, model });
@@ -7770,106 +7594,109 @@ function updateAIButtonsVisibility() {
 }
 
 function initThemeAndStyles() {
-  // 從 Storage 讀取設定，否則採用預設值
-  chrome.storage.local.get(['theme', 'fontSize', 'fontFamily', 'lineHeight', 'marginWidth', 'marginWidthScroll', 'marginWidthPaginated', 'marginTop', 'marginBottom', 'layoutMode', 'pagesDisplayed', 'ttsHighlightStyle', 'ttsRate', 'ttsVoicePrefs', 'ttsLastVoice', 'paperTexture', 'pagePadding', 'transitionEffect', 'ttsOnlyEdge', 'ttsSyncOffset'], (res) => {
-    if (res.ttsVoicePrefs && typeof res.ttsVoicePrefs === 'object') {
-      ttsVoicePrefs = { ...res.ttsVoicePrefs };
+  // 統一從單一資料源 GlobalPrefsStore 同步讀取全局預設（零延遲、零競態），再以當前書籍專屬偏好覆寫
+  globalPrefs.loadSync();
+  const res = globalPrefs.getAll();
+  if (res.ttsVoicePrefs && typeof res.ttsVoicePrefs === 'object') {
+    ttsVoicePrefs = { ...res.ttsVoicePrefs };
+  }
+  if (typeof res.ttsLastVoice === 'string') {
+    ttsLastVoice = res.ttsLastVoice;
+  }
+  // 優先使用當前書籍個別的設定（readingState.prefs / progress），其次使用全局設定，最後使用系統預設
+  const getPref = (key, defaultVal) => {
+    if (currentBook && currentBook.readingState && currentBook.readingState.prefs && currentBook.readingState.prefs[key] !== undefined) {
+      return currentBook.readingState.prefs[key];
     }
-    if (typeof res.ttsLastVoice === 'string') {
-      ttsLastVoice = res.ttsLastVoice;
+    if (currentBook && currentBook.progress && currentBook.progress[key] !== undefined) {
+      return currentBook.progress[key];
     }
-    // 優先使用當前書籍個別的設定，其次使用全局設定，最後使用系統預設
-    const getPref = (key, defaultVal) => {
-      if (currentBook && currentBook.progress && currentBook.progress[key] !== undefined) {
-        return currentBook.progress[key];
-      }
-      return res[key] !== undefined ? res[key] : defaultVal;
-    };
+    return (res[key] !== undefined && res[key] !== null) ? res[key] : defaultVal;
+  };
 
-    const resolvedTheme = getPref('theme', 'ocean');
-    const resolvedFontFamily = getPref('fontFamily', 'font-lxgw');
-    const resolvedFontSize = getPref('fontSize', 19);
-    const resolvedLineHeight = getPref('lineHeight', 1.5);
-    
-    // 桌面端上下滾動模式預設邊距為 2%，移動端及分頁模式預設為 5%
-    const defaultScrollMargin = isMobileDevice() ? 5 : 2;
-    const oldMarginWidth = getPref('marginWidth', 5);
-    marginWidthScroll = getPref('marginWidthScroll', getPref('marginWidth', defaultScrollMargin));
-    marginWidthPaginated = getPref('marginWidthPaginated', oldMarginWidth);
+  const resolvedTheme = getPref('theme', 'ocean');
+  const resolvedFontFamily = getPref('fontFamily', 'font-lxgw');
+  const resolvedFontSize = getPref('fontSize', 19);
+  const resolvedLineHeight = getPref('lineHeight', 1.5);
+  
+  // 桌面端上下滾動模式預設邊距為 2%，移動端及分頁模式預設為 5%
+  const defaultScrollMargin = isMobileDevice() ? 5 : 2;
+  const oldMarginWidth = getPref('marginWidth', 5);
+  marginWidthScroll = getPref('marginWidthScroll', getPref('marginWidth', defaultScrollMargin));
+  marginWidthPaginated = getPref('marginWidthPaginated', oldMarginWidth);
 
-    setTheme(resolvedTheme, false);
-    setFontFamily(resolvedFontFamily, false);
-    setFontSize(resolvedFontSize, false);
-    setLineHeight(resolvedLineHeight, false);
-    
-    // Determine which layoutMode is starting
-    let layoutMode = getPref('layoutMode', 'paginated');
-    if (isMobileDevice()) {
-      layoutMode = 'scroll';
+  setTheme(resolvedTheme, false);
+  setFontFamily(resolvedFontFamily, false);
+  setFontSize(resolvedFontSize, false);
+  setLineHeight(resolvedLineHeight, false);
+  
+  // Determine which layoutMode is starting
+  let layoutMode = getPref('layoutMode', 'paginated');
+  if (isMobileDevice()) {
+    layoutMode = 'scroll';
+  }
+  const activeMargin = (layoutMode === 'paginated') ? marginWidthPaginated : marginWidthScroll;
+  setMargins(activeMargin, false);
+  
+  setMarginTop(50, false); // 強制設定上方留白為 50px
+  setMarginBottom(50, false); // 強制設定下方留白為 50px
+  setPagePadding(40, false); // 強制設定紙張邊框留白為 40px
+  
+  // 是否僅顯示 Edge 語音
+  ttsOnlyEdge = res.ttsOnlyEdge === true;
+  updateEdgeFilterButtonVisibility();
+  
+  // 朗讀速度（兼容字串或數字格式，避免 .toFixed 報錯中斷後續初始化）
+  const parsedRate = Number(getPref('ttsRate', 1.0));
+  const savedRate = (Number.isFinite(parsedRate) && parsedRate >= 0.5 && parsedRate <= 3.0) ? parsedRate : 1.0;
+  tts.setRate(savedRate);
+  document.getElementById('tts-speed-slider').value = savedRate;
+  document.getElementById('tts-speed-val').textContent = `${savedRate.toFixed(1)}x`;
+
+
+  // 朗讀高亮樣式（默認：跟隨主題螢光筆）
+  const highlightStyle = res.ttsHighlightStyle || 'highlight-style-theme';
+  tts.highlightStyle = highlightStyle;
+  document.getElementById('tts-highlight-style-select').value = highlightStyle;
+  
+  // 顯示頁數
+  const pagesDisplayed = getPref('pagesDisplayed', 'auto');
+  setPagesDisplayed(pagesDisplayed, false);
+  document.getElementById('pages-displayed-select').value = pagesDisplayed;
+
+  // 紙張底紋
+  const savedTexture = getPref('paperTexture', 'texture-aged');
+  setPaperTexture(savedTexture, false);
+  document.getElementById('paper-texture-select').value = savedTexture;
+
+  // 翻頁動畫效果 (固定使用 slide 滑動效果)
+  let transitionEffect = 'slide';
+  setTransitionEffect(transitionEffect, false);
+
+  // 版面排版模式初始化
+  layoutMode = getPref('layoutMode', 'paginated');
+  if (isMobileDevice()) {
+    layoutMode = 'scroll';
+    // 隱藏移動端的版面排版模式選擇容器
+    const layoutRow = document.getElementById('layout-mode-container');
+    if (layoutRow) {
+      layoutRow.style.display = 'none';
     }
-    const activeMargin = (layoutMode === 'paginated') ? marginWidthPaginated : marginWidthScroll;
-    setMargins(activeMargin, false);
-    
-    setMarginTop(50, false); // 強制設定上方留白為 50px
-    setMarginBottom(50, false); // 強制設定下方留白為 50px
-    setPagePadding(40, false); // 強制設定紙張邊框留白為 40px
-    
-    // 是否僅顯示 Edge 語音
-    ttsOnlyEdge = res.ttsOnlyEdge === true;
-    updateEdgeFilterButtonVisibility();
-    
-    // 朗讀速度（兼容字串或數字格式，避免 .toFixed 報錯中斷後續初始化）
-    const parsedRate = Number(getPref('ttsRate', 1.0));
-    const savedRate = (Number.isFinite(parsedRate) && parsedRate >= 0.5 && parsedRate <= 3.0) ? parsedRate : 1.0;
-    tts.setRate(savedRate);
-    document.getElementById('tts-speed-slider').value = savedRate;
-    document.getElementById('tts-speed-val').textContent = `${savedRate.toFixed(1)}x`;
+  }
+  toggleLayoutMode(layoutMode, false); // 初始化時不寫入 storage
 
-
-    // 朗讀高亮樣式（默認：跟隨主題螢光筆）
-    const highlightStyle = res.ttsHighlightStyle || 'highlight-style-theme';
-    tts.highlightStyle = highlightStyle;
-    document.getElementById('tts-highlight-style-select').value = highlightStyle;
-    
-    // 顯示頁數
-    const pagesDisplayed = getPref('pagesDisplayed', 'auto');
-    setPagesDisplayed(pagesDisplayed, false);
-    document.getElementById('pages-displayed-select').value = pagesDisplayed;
-
-    // 紙張底紋
-    const savedTexture = getPref('paperTexture', 'texture-aged');
-    setPaperTexture(savedTexture, false);
-    document.getElementById('paper-texture-select').value = savedTexture;
-
-    // 翻頁動畫效果 (固定使用 slide 滑動效果)
-    let transitionEffect = 'slide';
-    setTransitionEffect(transitionEffect, false);
-
-    // 版面排版模式初始化
-    layoutMode = getPref('layoutMode', 'paginated');
-    if (isMobileDevice()) {
-      layoutMode = 'scroll';
-      // 隱藏移動端的版面排版模式選擇容器
-      const layoutRow = document.getElementById('layout-mode-container');
-      if (layoutRow) {
-        layoutRow.style.display = 'none';
-      }
-    }
-    toggleLayoutMode(layoutMode, false); // 初始化時不寫入 storage
-
-    // 反向初始化 UI 控制器值
-    document.getElementById('font-family-select').value = resolvedFontFamily;
-    document.getElementById('font-size-slider').value = resolvedFontSize;
-    document.getElementById('line-height-slider').value = resolvedLineHeight;
-    document.getElementById('margin-width-slider').value = (layoutMode === 'paginated') ? marginWidthPaginated : marginWidthScroll;
-    document.getElementById('margin-top-slider').value = 50;
-    document.getElementById('margin-bottom-slider').value = 50;
-    document.getElementById('page-padding-slider').value = 40;
-    
-    document.querySelectorAll('.theme-dot').forEach(dot => {
-      if (dot.getAttribute('data-theme') === resolvedTheme) dot.classList.add('active');
-      else dot.classList.remove('active');
-    });
+  // 反向初始化 UI 控制器值
+  document.getElementById('font-family-select').value = resolvedFontFamily;
+  document.getElementById('font-size-slider').value = resolvedFontSize;
+  document.getElementById('line-height-slider').value = resolvedLineHeight;
+  document.getElementById('margin-width-slider').value = (layoutMode === 'paginated') ? marginWidthPaginated : marginWidthScroll;
+  document.getElementById('margin-top-slider').value = 50;
+  document.getElementById('margin-bottom-slider').value = 50;
+  document.getElementById('page-padding-slider').value = 40;
+  
+  document.querySelectorAll('.theme-dot').forEach(dot => {
+    if (dot.getAttribute('data-theme') === resolvedTheme) dot.classList.add('active');
+    else dot.classList.remove('active');
   });
 }
 
@@ -7907,9 +7734,7 @@ function setTheme(theme, writeToStorage = true) {
   }
 
   if (writeToStorage) {
-    chrome.storage.local.set({ theme });
-    try { localStorage.setItem('theme', JSON.stringify(theme)); } catch (e) {}
-    markGlobalSettingsUpdated();
+    globalPrefs.set('theme', theme);
     if (currentBook) {
       saveProgressDebounced({ theme });
     }
@@ -7931,8 +7756,7 @@ function setFontFamily(fontFamily, writeToStorage = true) {
   }
 
   if (writeToStorage) {
-    chrome.storage.local.set({ fontFamily });
-    markGlobalSettingsUpdated();
+    globalPrefs.set('fontFamily', fontFamily);
     if (currentBook) {
       saveProgressDebounced({ fontFamily });
     }
@@ -7945,8 +7769,7 @@ function setFontSize(size, writeToStorage = true) {
   document.getElementById('book-content').style.fontSize = `${numSize}px`;
   document.getElementById('font-size-val').textContent = `${numSize}px`;
   if (writeToStorage) {
-    chrome.storage.local.set({ fontSize: numSize });
-    markGlobalSettingsUpdated();
+    globalPrefs.set('fontSize', numSize);
     if (currentBook) {
       saveProgressDebounced({ fontSize: numSize });
     }
@@ -7966,8 +7789,7 @@ function setLineHeight(val, writeToStorage = true) {
   bookContent.style.setProperty('--book-line-height', numVal);
   document.getElementById('line-height-val').textContent = numVal;
   if (writeToStorage) {
-    chrome.storage.local.set({ lineHeight: numVal });
-    markGlobalSettingsUpdated();
+    globalPrefs.set('lineHeight', numVal);
     if (currentBook) {
       saveProgressDebounced({ lineHeight: numVal });
     }
@@ -7996,12 +7818,9 @@ function setMargins(val, writeToStorage = true) {
   
   if (writeToStorage) {
     const key = isPaginated ? 'marginWidthPaginated' : 'marginWidthScroll';
-    const dataToSave = {};
-    dataToSave[key] = numVal;
-    chrome.storage.local.set(dataToSave);
+    const dataToSave = { [key]: numVal };
+    globalPrefs.set(key, numVal);
     if (currentBook) {
-      if (!currentBook.progress) currentBook.progress = {};
-      currentBook.progress[key] = numVal;
       saveProgressDebounced(dataToSave);
     }
   }
@@ -8016,7 +7835,7 @@ function setMarginTop(val, writeToStorage = true) {
   const intVal = parseInt(val) || 40;
   document.getElementById('margin-top-val').textContent = `${intVal}px`;
   if (writeToStorage) {
-    chrome.storage.local.set({ marginTop: intVal });
+    globalPrefs.set('marginTop', intVal);
     if (currentBook) {
       saveProgressDebounced({ marginTop: intVal });
     }
@@ -8032,7 +7851,7 @@ function setMarginBottom(val, writeToStorage = true) {
   const intVal = parseInt(val) || 40;
   document.getElementById('margin-bottom-val').textContent = `${intVal}px`;
   if (writeToStorage) {
-    chrome.storage.local.set({ marginBottom: intVal });
+    globalPrefs.set('marginBottom', intVal);
     if (currentBook) {
       saveProgressDebounced({ marginBottom: intVal });
     }
@@ -8051,7 +7870,7 @@ function setPagePadding(val, writeToStorage = true) {
     valEl.textContent = `${intVal}px`;
   }
   if (writeToStorage) {
-    chrome.storage.local.set({ pagePadding: intVal });
+    globalPrefs.set('pagePadding', intVal);
     if (currentBook) {
       saveProgressDebounced({ pagePadding: intVal });
     }
@@ -8066,7 +7885,7 @@ function setPagesDisplayed(val, writeToStorage = true) {
   const topIdx = getTopVisibleElementIndex();
   currentPagesDisplayed = val || 'auto';
   if (writeToStorage) {
-    chrome.storage.local.set({ pagesDisplayed: currentPagesDisplayed });
+    globalPrefs.set('pagesDisplayed', currentPagesDisplayed);
     if (currentBook) {
       saveProgressDebounced({ pagesDisplayed: currentPagesDisplayed });
     }
@@ -8084,7 +7903,7 @@ function setPaperTexture(texture, writeToStorage = true) {
   classesToRemove.forEach(c => document.body.classList.remove(c));
   document.body.classList.add(currentPaperTexture);
   if (writeToStorage) {
-    chrome.storage.local.set({ paperTexture: currentPaperTexture });
+    globalPrefs.set('paperTexture', currentPaperTexture);
     if (currentBook) {
       saveProgressDebounced({ paperTexture: currentPaperTexture });
     }
@@ -8098,7 +7917,7 @@ function setTransitionEffect(effect, writeToStorage = true) {
   classesToRemove.forEach(c => html.classList.remove(c));
   html.classList.add(`transition-${effect}`);
   if (writeToStorage) {
-    chrome.storage.local.set({ transitionEffect: effect });
+    globalPrefs.set('transitionEffect', effect);
     if (currentBook) {
       saveProgressDebounced({ transitionEffect: effect });
     }
@@ -8212,8 +8031,7 @@ function updatePageTextureTranslate() {
 }
 
 function setTtsHighlightStyle(style) {
-  chrome.storage.local.set({ ttsHighlightStyle: style });
-  markGlobalSettingsUpdated();
+  globalPrefs.set('ttsHighlightStyle', style);
   if (typeof tts.updateHighlightStyle === 'function') {
     tts.updateHighlightStyle(style);
   } else {
@@ -8442,7 +8260,7 @@ function toggleLayoutMode(mode, saveToStorage = true) {
   }
   
   if (saveToStorage && !isMobileDevice()) {
-    chrome.storage.local.set({ layoutMode: mode });
+    globalPrefs.set('layoutMode', mode);
     if (currentBook) {
       saveProgressDebounced({ layoutMode: mode });
     }
@@ -12868,8 +12686,8 @@ async function handleExportBackup(backupMode = 'full') {
             backupProgressText.textContent = `${getMsg('backing_up')} (${i + 1}/${books.length})`;
           }
 
-          const localProg = getNewerLocalProgress(book);
-          const effectiveProgress = localProg ? { ...(book.progress || {}), ...localProg } : (book.progress || null);
+          const hydratedForBackup = bookStateManager.hydrateBook({ ...book }, { autoFlushRecovered: false });
+          const effectiveProgress = hydratedForBackup.progress || null;
 
           const validStats = (book.stats && typeof book.stats === 'object') ? {
             totalTime: Number(book.stats.totalTime) || 0,
@@ -13049,8 +12867,8 @@ async function handleExportBackup(backupMode = 'full') {
         backupProgressText.textContent = `${getMsg('backing_up')} (${i + 1}/${books.length})`;
       }
 
-      const localProg = getNewerLocalProgress(book);
-      const effectiveProgress = localProg ? { ...(book.progress || {}), ...localProg } : (book.progress || null);
+      const hydratedForBackup = bookStateManager.hydrateBook({ ...book }, { autoFlushRecovered: false });
+      const effectiveProgress = hydratedForBackup.progress || null;
 
       const validStats = (book.stats && typeof book.stats === 'object') ? {
         totalTime: Number(book.stats.totalTime) || 0,
@@ -13418,11 +13236,8 @@ function handleImportBackup(e) {
             hasFile: Boolean(b.hasFile && fileObj)
           };
 
-          if (b.progress && typeof b.progress === 'object') {
-            saveProgressToLocalStorage(b.id, b.progress);
-          }
-
           await library.importBook(book);
+          bookStateManager.clearWAL(b.id);
         }
 
         // 合併並還原自定義資料夾列表
@@ -13456,6 +13271,7 @@ function handleImportBackup(e) {
               }
             }
           });
+          globalPrefs.set('aiPromptsTemplates', currentTemplates);
           chrome.storage.local.set({ aiPromptsTemplates: currentTemplates }, () => {
             aiPromptsTemplatesList = currentTemplates;
             initAISuggestions();
@@ -13524,11 +13340,8 @@ function handleImportBackup(e) {
             hasFile: Boolean(fileObj)
           };
 
-          if (b.progress && typeof b.progress === 'object') {
-            saveProgressToLocalStorage(b.id, b.progress);
-          }
-
           await library.importBook(book);
+          bookStateManager.clearWAL(b.id);
         }
       }
 
@@ -13787,17 +13600,20 @@ window.openSingleBookStatsModal = openSingleBookStatsModal;
 
 // ==================== 15. 書庫資料夾與批量管理邏輯 ====================
 
-// 獲取自定義資料夾列表
+// 獲取自定義資料夾列表（統一從 GlobalPrefsStore 讀取）
 function getCustomFolders() {
-  const foldersJson = localStorage.getItem('edgereader_custom_folders') || localStorage.getItem('custom_folders');
-  return foldersJson ? JSON.parse(foldersJson) : [];
+  globalPrefs.loadSync();
+  const folders = globalPrefs.get('customFolders', []);
+  return Array.isArray(folders) ? [...folders] : [];
 }
 
-// 保存自定義資料夾列表
-function saveCustomFolders(folders) {
-  localStorage.setItem('edgereader_custom_folders', JSON.stringify(folders));
-  localStorage.setItem('custom_folders', JSON.stringify(folders));
-  localStorage.setItem('edgereader_settings_updated_at', String(Date.now()));
+// 保存自定義資料夾列表（統一寫入 GlobalPrefsStore 並觸發雲端設定同步）
+function saveCustomFolders(folders, deletedFoldersOverride = undefined) {
+  const patch = { customFolders: Array.isArray(folders) ? folders : [] };
+  if (Array.isArray(deletedFoldersOverride)) {
+    patch.deletedFolders = deletedFoldersOverride;
+  }
+  globalPrefs.setMany(patch);
   if (typeof syncManager !== 'undefined' && syncManager.isWebDAVEnabled()) {
     syncManager.syncSettings().catch(() => {});
   }
@@ -13814,17 +13630,8 @@ async function createFolder(folderName) {
   folders.push(folderName);
 
   // 若曾被刪除過，從已刪除墓碑中移除
-  try {
-    const rawDel = localStorage.getItem('edgereader_deleted_folders');
-    const delList = rawDel ? JSON.parse(rawDel) : [];
-    const delIdx = delList.indexOf(folderName);
-    if (delIdx > -1) {
-      delList.splice(delIdx, 1);
-      localStorage.setItem('edgereader_deleted_folders', JSON.stringify(delList));
-    }
-  } catch (_) {}
-
-  saveCustomFolders(folders);
+  const delList = [...(globalPrefs.get('deletedFolders', []) || [])].filter(f => f !== folderName);
+  saveCustomFolders(folders, delList);
   document.getElementById('folder-dialog').close();
   await renderBookshelf();
 }
@@ -13834,7 +13641,6 @@ async function renameFolder(oldName, newName) {
   if (!oldName || !newName || oldName === newName) return;
   const folders = getCustomFolders();
   
-  // 更新 localStorage 列表
   const oldIdx = folders.indexOf(oldName);
   const newIdx = folders.indexOf(newName);
   if (newIdx > -1) {
@@ -13850,16 +13656,9 @@ async function renameFolder(oldName, newName) {
   }
 
   // oldName 寫入已刪除墓碑，newName 從墓碑中清除
-  try {
-    const rawDel = localStorage.getItem('edgereader_deleted_folders');
-    const delList = rawDel ? JSON.parse(rawDel) : [];
-    if (!delList.includes(oldName)) delList.push(oldName);
-    const newIdxInDel = delList.indexOf(newName);
-    if (newIdxInDel > -1) delList.splice(newIdxInDel, 1);
-    localStorage.setItem('edgereader_deleted_folders', JSON.stringify(delList));
-  } catch (_) {}
-
-  saveCustomFolders(folders);
+  const delList = [...(globalPrefs.get('deletedFolders', []) || [])].filter(f => f !== newName);
+  if (!delList.includes(oldName)) delList.push(oldName);
+  saveCustomFolders(folders, delList);
 
   // 更新所有屬於該資料夾的書籍
   const books = await library.getAllBooks();
@@ -13891,16 +13690,9 @@ async function deleteFolder(folderName) {
     }
 
     // 寫入已刪除資料夾墓碑，徹底阻斷多端 WebDAV 同步時從遠端舊數據被「并集復活」
-    try {
-      const rawDel = localStorage.getItem('edgereader_deleted_folders');
-      const delList = rawDel ? JSON.parse(rawDel) : [];
-      if (!delList.includes(folderName)) {
-        delList.push(folderName);
-        localStorage.setItem('edgereader_deleted_folders', JSON.stringify(delList));
-      }
-    } catch (_) {}
-
-    saveCustomFolders(folders);
+    const delList = [...(globalPrefs.get('deletedFolders', []) || [])];
+    if (!delList.includes(folderName)) delList.push(folderName);
+    saveCustomFolders(folders, delList);
 
     // 將資料夾內的所有書籍移至根目錄 (null)
     const books = await library.getAllBooks();

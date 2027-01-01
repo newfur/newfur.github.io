@@ -8,6 +8,15 @@ import {
   isEncryptedJsonEnvelope,
   isEncryptedBinaryBlob
 } from './crypto.js';
+import {
+  globalPrefs,
+  normalizeBookReadingState,
+  flattenReadingStateToProgress,
+  mergeBookReadingStates,
+  computeBookPrefsSignature,
+  computeBookPositionSignature,
+  splitProgressPatch
+} from './state.js';
 
 const DEFAULT_SYNC_CONFIG = {
   storageMode: 'local', // 'local' | 'webdav'
@@ -61,8 +70,9 @@ function formatSyncBytes(bytes) {
 }
 
 export class SyncManager {
-  constructor(library) {
+  constructor(library, options = {}) {
     this.library = library;
+    this.bookStateManager = options.bookStateManager || null;
     this.config = { ...DEFAULT_SYNC_CONFIG };
     this.client = null;
     this.state = 'idle'; // 'idle' | 'syncing' | 'success' | 'error'
@@ -557,53 +567,100 @@ export class SyncManager {
   }
 
   _computeBookPrefsSig(book) {
-    const p = (book && book.progress) || {};
-    return [
-      p.theme ?? '',
-      p.fontFamily ?? '',
-      p.fontSize ?? '',
-      p.lineHeight ?? '',
-      p.marginWidthScroll ?? '',
-      p.marginWidthPaginated ?? '',
-      p.layoutMode ?? '',
-      p.pagesDisplayed ?? '',
-      p.paperTexture ?? '',
-      p.ttsRate ?? '',
-      p.ttsVoice ?? ''
-    ].join('~');
+    return computeBookPrefsSignature(book);
   }
 
   _clearStaleLocalProgressCache(bookId, remoteUpdatedAt) {
+    if (this.bookStateManager) {
+      this.bookStateManager.clearWAL(bookId, remoteUpdatedAt);
+      return;
+    }
     try {
       if (typeof localStorage === 'undefined') return;
-      const key = `edgereader_progress_${bookId}`;
-      const raw = localStorage.getItem(key);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      const localTs = Number(parsed?.lastUpdated || parsed?.updatedAt) || 0;
-      if (localTs <= (Number(remoteUpdatedAt) || 0)) {
-        localStorage.removeItem(key);
+      const limitTs = Number(remoteUpdatedAt) || 0;
+      for (const key of [`edgereader_pending_state_${bookId}`, `edgereader_progress_${bookId}`]) {
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw);
+        const localTs = Math.max(
+          Number(parsed?.positionUpdatedAt) || 0,
+          Number(parsed?.prefsUpdatedAt) || 0,
+          Number(parsed?.lastUpdated || parsed?.updatedAt) || 0
+        );
+        if (localTs <= limitTs) {
+          localStorage.removeItem(key);
+        }
       }
     } catch (_) {}
   }
 
   _computeLocalBookSig(book) {
     if (!book) return '';
-    const p = book.progress || {};
+    const state = normalizeBookReadingState(book);
     return [
       Number(book.lastReadAt) || 0,
-      Number(p.percent) || 0,
-      Number(p.chapterIndex) || 0,
-      Number(p.elementIndex) || 0,
-      Number(p.currentPageIndex) || 0,
-      Number(p.activeSentenceIndex) || 0,
-      this._computeBookPrefsSig(book),
+      state.positionUpdatedAt || 0,
+      state.prefsUpdatedAt || 0,
+      computeBookPositionSignature(book),
+      computeBookPrefsSignature(book),
       book.folder || '',
       Array.isArray(book.notes) ? book.notes.length : 0,
       Array.isArray(book.bookmarks) ? book.bookmarks.length : 0,
       Array.isArray(book.aiChats) ? book.aiChats.length : 0,
       Number(book.stats?.totalTime) || 0
     ].join('|');
+  }
+
+  _mergePendingWALIntoBook(book) {
+    if (!book || !book.id) return book;
+    if (this.bookStateManager) {
+      return this.bookStateManager.hydrateBook({ ...book }, { autoFlushRecovered: false });
+    }
+    let wal = null;
+    try {
+      const rawNew = safeStorageGet(`edgereader_pending_state_${book.id}`);
+      if (rawNew) {
+        const p = JSON.parse(rawNew);
+        if (p && typeof p === 'object') wal = p;
+      } else {
+        const rawLegacy = safeStorageGet(`edgereader_progress_${book.id}`) || safeStorageGet(`progress_${book.id}`);
+        if (rawLegacy) {
+          const p = JSON.parse(rawLegacy);
+          if (p && typeof p === 'object') {
+            const ts = Number(p.lastUpdated || p.updatedAt) || 0;
+            const { position, prefs } = splitProgressPatch(p);
+            wal = {
+              position,
+              positionUpdatedAt: Object.keys(position).length > 0 ? ts : 0,
+              prefs,
+              prefsUpdatedAt: Object.keys(prefs).length > 0 ? ts : 0
+            };
+          }
+        }
+      }
+    } catch (_) {}
+
+    const baseState = normalizeBookReadingState(book);
+    if (!wal) {
+      return {
+        ...book,
+        readingState: baseState,
+        progress: flattenReadingStateToProgress(baseState)
+      };
+    }
+
+    const walTs = Math.max(Number(wal.positionUpdatedAt) || 0, Number(wal.prefsUpdatedAt) || 0);
+    const merged = mergeBookReadingStates(book, {
+      lastReadAt: walTs,
+      readingState: wal,
+      progress: flattenReadingStateToProgress(wal)
+    });
+    return {
+      ...book,
+      readingState: merged.readingState,
+      progress: merged.progress,
+      lastReadAt: merged.lastReadAt
+    };
   }
 
   async syncSingleBookRecord(bookId, bookData = null, options = {}) {
@@ -617,75 +674,38 @@ export class SyncManager {
     }
     if (!book) return;
 
-    // 讀取最新的 localStorage 即時緩存（修正鍵名 edgereader_progress_ 與時間戳欄位 lastUpdated，並保留 0% 進度下的單書字號/行距設定）
-    let progress = book.progress ? { ...book.progress } : null;
-    let effectiveLastReadAt = Number(book.lastReadAt) || 0;
-    try {
-      const rawProg = safeStorageGet('edgereader_progress_' + book.id) || safeStorageGet('progress_' + book.id);
-      if (rawProg) {
-        const lsProg = JSON.parse(rawProg);
-        if (lsProg && typeof lsProg === 'object') {
-          const dbPct = Number(progress?.percent) || 0;
-          const lsPct = Number(lsProg.percent) || 0;
-          const lsTs = Number(lsProg.lastUpdated || lsProg.updatedAt) || 0;
-          if (!progress || lsTs > effectiveLastReadAt || (lsPct > 0 && dbPct === 0)) {
-            const merged = { ...(progress || {}), ...lsProg };
-            // 保護非零進度不被 0% 覆蓋（例如僅在 0% 或未含 percent 時調整字號/行距）
-            if (dbPct > 0 && !(lsPct > 0)) {
-              merged.percent = dbPct;
-              if (progress?.chapterIndex !== undefined) merged.chapterIndex = progress.chapterIndex;
-              if (progress?.elementIndex !== undefined) merged.elementIndex = progress.elementIndex;
-              if (progress?.currentPageIndex !== undefined) merged.currentPageIndex = progress.currentPageIndex;
-            }
-            progress = merged;
-            if (lsTs > effectiveLastReadAt) effectiveLastReadAt = lsTs;
-          }
-        }
-      }
-    } catch (e) {}
+    // 透過單一資料源 state.js 匯總結構化 readingState（含未落盤 WAL 保護）並同時導出扁平 progress 以相容舊版客戶端
+    const effectiveBook = this._mergePendingWALIntoBook(book);
+    const readingState = normalizeBookReadingState(effectiveBook);
+    const progress = flattenReadingStateToProgress(readingState);
+    const lastReadAt = Math.max(
+      Number(effectiveBook.lastReadAt) || 0,
+      readingState.positionUpdatedAt || 0,
+      readingState.prefsUpdatedAt || 0
+    );
 
-    const lastReadAt = effectiveLastReadAt;
     const payload = {
-      id: book.id,
-      title: book.title || '',
-      author: book.author || '',
-      format: book.format || '',
-      size: book.size || 0,
-      addedAt: book.addedAt || Date.now(),
+      id: effectiveBook.id,
+      title: effectiveBook.title || '',
+      author: effectiveBook.author || '',
+      format: effectiveBook.format || '',
+      size: effectiveBook.size || 0,
+      addedAt: effectiveBook.addedAt || Date.now(),
       lastReadAt,
       // 保留真实阅读时间基准，避免未读书籍(lastReadAt=0)被伪装成“刚刚读过”而触发自循环覆盖
-      recordUpdatedAt: lastReadAt > 0 ? lastReadAt : (Number(book.addedAt) || 0),
+      recordUpdatedAt: lastReadAt > 0 ? lastReadAt : (Number(effectiveBook.addedAt) || 0),
+      readingState,
       progress,
-      bookmarks: book.bookmarks || [],
-      notes: book.notes || [],
-      stats: book.stats || { totalTime: 0, readingDays: {}, hourlyDist: {} },
-      aiChats: book.aiChats || [],
-      bookSummary: book.bookSummary || '',
-      chapterSummaries: book.chapterSummaries || {},
-      folder: book.folder || null
+      bookmarks: effectiveBook.bookmarks || [],
+      notes: effectiveBook.notes || [],
+      stats: effectiveBook.stats || { totalTime: 0, readingDays: {}, hourlyDist: {} },
+      aiChats: effectiveBook.aiChats || [],
+      bookSummary: effectiveBook.bookSummary || '',
+      chapterSummaries: effectiveBook.chapterSummaries || {},
+      folder: effectiveBook.folder || null
     };
 
-    await this._putRemoteJson(`records/book_${book.id}.json`, payload);
-  }
-
-  _readStoredSetting(key, fallback = undefined) {
-    const raw = safeStorageGet(key);
-    if (raw === null || raw === undefined || raw === '') return fallback;
-    try {
-      return JSON.parse(raw);
-    } catch (_) {
-      return raw;
-    }
-  }
-
-  _writeStoredSetting(key, value) {
-    if (value === undefined || value === null) return;
-    safeStorageSet(key, JSON.stringify(value));
-    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === 'function') {
-      try {
-        chrome.storage.local.set({ [key]: value });
-      } catch (_) {}
-    }
+    await this._putRemoteJson(`records/book_${effectiveBook.id}.json`, payload);
   }
 
   async syncSettings(options = {}) {
@@ -694,135 +714,16 @@ export class SyncManager {
       await this._ensureVaultReady();
     }
 
-    let localUpdatedAt = 0;
-    try {
-      localUpdatedAt = parseInt(safeStorageGet('edgereader_settings_updated_at') || '0', 10) || 0;
-    } catch (_) {}
-
-    const rawRate = this._readStoredSetting('ttsRate', undefined);
-    const parsedRate = Number(rawRate);
-    const rawFontSize = this._readStoredSetting('fontSize', undefined);
-    const parsedFontSize = Number(rawFontSize);
-    const rawLineHeight = this._readStoredSetting('lineHeight', undefined);
-    const parsedLineHeight = Number(rawLineHeight);
-
-    const localSettings = {
-      version: '1.0',
-      updatedAt: localUpdatedAt || Date.now(),
-      theme: this._readStoredSetting('theme', null),
-      fontFamily: this._readStoredSetting('fontFamily', null),
-      fontSize: Number.isFinite(parsedFontSize) && parsedFontSize > 0 ? parsedFontSize : null,
-      lineHeight: Number.isFinite(parsedLineHeight) && parsedLineHeight > 0 ? parsedLineHeight : null,
-      customFolders: null,
-      deletedFolders: [],
-      aiPromptsTemplates: null,
-      coverWidth: safeStorageGet('coverWidth') || '180',
-      ttsProvider: this._readStoredSetting('ttsProvider', 'edge') || 'edge',
-      ttsRate: (Number.isFinite(parsedRate) && parsedRate >= 0.5 && parsedRate <= 3.0) ? parsedRate : null,
-      ttsVoicePrefs: this._readStoredSetting('ttsVoicePrefs', null),
-      ttsLastVoice: this._readStoredSetting('ttsLastVoice', null),
-      ttsDefaultVoice: this._readStoredSetting('ttsDefaultVoice', null),
-      ttsHighlightStyle: this._readStoredSetting('ttsHighlightStyle', null),
-      ttsOnlyEdge: this._readStoredSetting('ttsOnlyEdge', null)
-    };
-
-    try {
-      const rawFolders = safeStorageGet('edgereader_custom_folders') || safeStorageGet('custom_folders');
-      if (rawFolders) localSettings.customFolders = JSON.parse(rawFolders);
-    } catch (e) {}
-
-    try {
-      const rawDeleted = safeStorageGet('edgereader_deleted_folders');
-      if (rawDeleted) localSettings.deletedFolders = JSON.parse(rawDeleted);
-    } catch (e) {}
-    if (!Array.isArray(localSettings.deletedFolders)) localSettings.deletedFolders = [];
-
-    try {
-      const rawPrompts = safeStorageGet('aiPromptsTemplates');
-      if (rawPrompts) localSettings.aiPromptsTemplates = JSON.parse(rawPrompts);
-    } catch (e) {}
-
-    // 404 返回 null；非 404 网络/鉴权错误直接抛出，避免把网络瞬断误当成远端无配置
+    // 統一委託給 GlobalPrefsStore（零手工白名單，Schema 中所有全局配置自動全量同步 + 資料夾墓碑並集）
     const remoteSettings = await this._getRemoteJson('config/settings.json');
+    const result = globalPrefs.mergeFromSync(remoteSettings, {
+      forceReencrypt: Boolean(options.forceReencrypt)
+    });
 
-    if (remoteSettings && typeof remoteSettings === 'object') {
-      const remoteUpdatedAt = Number(remoteSettings.updatedAt) || 0;
-      const remoteDeletedFolders = Array.isArray(remoteSettings.deletedFolders) ? remoteSettings.deletedFolders : [];
-
-      const mergedDeletedFolders = Array.from(new Set([...localSettings.deletedFolders, ...remoteDeletedFolders]));
-      const deletedChangedRemote = mergedDeletedFolders.length !== remoteDeletedFolders.length;
-      safeStorageSet('edgereader_deleted_folders', JSON.stringify(mergedDeletedFolders));
-      localSettings.deletedFolders = mergedDeletedFolders;
-
-      if (remoteUpdatedAt > localUpdatedAt) {
-        if (remoteSettings.theme !== null && remoteSettings.theme !== undefined) {
-          this._writeStoredSetting('theme', remoteSettings.theme);
-        }
-        if (typeof remoteSettings.fontFamily === 'string' && remoteSettings.fontFamily) {
-          this._writeStoredSetting('fontFamily', remoteSettings.fontFamily);
-        }
-        if (Number.isFinite(Number(remoteSettings.fontSize)) && Number(remoteSettings.fontSize) > 0) {
-          this._writeStoredSetting('fontSize', Number(remoteSettings.fontSize));
-        }
-        if (Number.isFinite(Number(remoteSettings.lineHeight)) && Number(remoteSettings.lineHeight) > 0) {
-          this._writeStoredSetting('lineHeight', Number(remoteSettings.lineHeight));
-        }
-        let cleanRemoteFolders = remoteSettings.customFolders;
-        if (Array.isArray(remoteSettings.customFolders)) {
-          cleanRemoteFolders = remoteSettings.customFolders.filter(f => !mergedDeletedFolders.includes(f));
-          const serialized = JSON.stringify(cleanRemoteFolders);
-          safeStorageSet('edgereader_custom_folders', serialized);
-          safeStorageSet('custom_folders', serialized);
-        }
-        if (deletedChangedRemote || options.forceReencrypt) {
-          await this._putRemoteJson('config/settings.json', {
-            ...remoteSettings,
-            customFolders: cleanRemoteFolders,
-            deletedFolders: mergedDeletedFolders
-          });
-        }
-        if (remoteSettings.coverWidth) {
-          safeStorageSet('coverWidth', String(remoteSettings.coverWidth));
-        }
-        if (remoteSettings.ttsProvider) {
-          this._writeStoredSetting('ttsProvider', remoteSettings.ttsProvider);
-        }
-        if (Number.isFinite(Number(remoteSettings.ttsRate)) && Number(remoteSettings.ttsRate) >= 0.5 && Number(remoteSettings.ttsRate) <= 3.0) {
-          this._writeStoredSetting('ttsRate', Number(remoteSettings.ttsRate));
-        }
-        if (remoteSettings.ttsVoicePrefs && typeof remoteSettings.ttsVoicePrefs === 'object') {
-          this._writeStoredSetting('ttsVoicePrefs', remoteSettings.ttsVoicePrefs);
-        }
-        if (typeof remoteSettings.ttsLastVoice === 'string' && remoteSettings.ttsLastVoice) {
-          this._writeStoredSetting('ttsLastVoice', remoteSettings.ttsLastVoice);
-        }
-        if (typeof remoteSettings.ttsDefaultVoice === 'string') {
-          this._writeStoredSetting('ttsDefaultVoice', remoteSettings.ttsDefaultVoice);
-        }
-        if (typeof remoteSettings.ttsHighlightStyle === 'string' && remoteSettings.ttsHighlightStyle) {
-          this._writeStoredSetting('ttsHighlightStyle', remoteSettings.ttsHighlightStyle);
-        }
-        if (typeof remoteSettings.ttsOnlyEdge === 'boolean') {
-          this._writeStoredSetting('ttsOnlyEdge', remoteSettings.ttsOnlyEdge);
-        }
-        if (remoteSettings.aiPromptsTemplates) {
-          safeStorageSet('aiPromptsTemplates', JSON.stringify(remoteSettings.aiPromptsTemplates));
-        }
-        safeStorageSet('edgereader_settings_updated_at', String(remoteUpdatedAt));
-      } else if (localUpdatedAt > remoteUpdatedAt || deletedChangedRemote || options.forceReencrypt) {
-        const localFoldersList = Array.isArray(localSettings.customFolders) ? localSettings.customFolders : [];
-        const cleanLocalFolders = localFoldersList.filter(f => !mergedDeletedFolders.includes(f));
-        localSettings.customFolders = cleanLocalFolders;
-        const serialized = JSON.stringify(cleanLocalFolders);
-        safeStorageSet('edgereader_custom_folders', serialized);
-        safeStorageSet('custom_folders', serialized);
-        await this._putRemoteJson('config/settings.json', localSettings);
-      }
-      // remoteUpdatedAt === localUpdatedAt 且墓碑无变更时跳过无意义的 PUT！
-    } else {
-      await this._putRemoteJson('config/settings.json', localSettings);
-      safeStorageSet('edgereader_settings_updated_at', String(localSettings.updatedAt));
+    if (result.needsRemotePush && result.payloadToPush) {
+      await this._putRemoteJson('config/settings.json', result.payloadToPush);
     }
+    return result;
   }
 
   _saveRemoteBookCache() {
@@ -1131,6 +1032,11 @@ export class SyncManager {
       });
 
       try {
+        // 0. 同步开始前先将内存防抖与未落盘的阅读状态刷入 IndexedDB，确保单一数据源一致
+        if (this.bookStateManager && typeof this.bookStateManager.flush === 'function') {
+          try { await this.bookStateManager.flush(); } catch (_) {}
+        }
+
         // 1. 确保远端基础目录存在（已缓存时 0 次网络请求）
         await this._ensureRemoteDirectories();
 
@@ -1468,12 +1374,19 @@ export class SyncManager {
             emitBookProgress('merge', `正在同步《${title}》阅读进度与笔记...`, title);
             const remoteRecord = await this._getRemoteJson(`records/book_${id}.json`).catch(ignoreNonVaultErr);
             if (remoteRecord) {
+              const localState = normalizeBookReadingState(localBook);
+              const remoteState = normalizeBookReadingState(remoteRecord);
               const localLastRead = Number(localBook.lastReadAt) || 0;
               const remoteLastRead = Number(remoteRecord.lastReadAt) || 0;
               const remoteRecordUpdated = Number(remoteRecord.recordUpdatedAt) || remoteLastRead;
 
-              const isRemoteNewer = remoteRecordUpdated > localLastRead;
-              const isLocalNewer = localLastRead > remoteRecordUpdated;
+              const isRemotePosNewer = remoteState.positionUpdatedAt > localState.positionUpdatedAt;
+              const isLocalPosNewer = localState.positionUpdatedAt > remoteState.positionUpdatedAt;
+              const isRemotePrefsNewer = remoteState.prefsUpdatedAt > localState.prefsUpdatedAt;
+              const isLocalPrefsNewer = localState.prefsUpdatedAt > remoteState.prefsUpdatedAt;
+              const isRemoteNewer = remoteRecordUpdated > localLastRead || isRemotePosNewer || isRemotePrefsNewer;
+              const isLocalNewer = localLastRead > remoteRecordUpdated || isLocalPosNewer || isLocalPrefsNewer;
+
               const localNotesCount = Array.isArray(localBook.notes) ? localBook.notes.length : 0;
               const remoteNotesCount = Array.isArray(remoteRecord.notes) ? remoteRecord.notes.length : 0;
               const localBookmarksCount = Array.isArray(localBook.bookmarks) ? localBook.bookmarks.length : 0;
@@ -1482,22 +1395,37 @@ export class SyncManager {
               const localPrefsSig = this._computeBookPrefsSig(localBook);
               const remotePrefsSig = this._computeBookPrefsSig(remoteRecord);
               const prefsDiffer = localPrefsSig !== remotePrefsSig;
-              const remoteHasPrefsLocalLacks = Boolean(prefsDiffer && !isLocalNewer && remotePrefsSig.replace(/~/g, '').length > 0 && localPrefsSig.replace(/~/g, '').length === 0);
+              const remoteHasPrefsLocalLacks = Boolean(prefsDiffer && !isLocalPrefsNewer && remotePrefsSig.replace(/~/g, '').length > 0 && localPrefsSig.replace(/~/g, '').length === 0);
 
-              if (isRemoteNewer || remoteHasPrefsLocalLacks || (remoteRecord.folder && !localBook.folder && !isLocalNewer) || remoteNotesCount > localNotesCount || remoteBookmarksCount > localBookmarksCount) {
+              // 当一端位置更新、另一端排版/语音偏好更新时，双方双向合并后再回写云端，两端零丢失
+              const needImportRemote = Boolean(
+                isRemoteNewer ||
+                remoteHasPrefsLocalLacks ||
+                (remoteRecord.folder && !localBook.folder && !isLocalNewer) ||
+                remoteNotesCount > localNotesCount ||
+                remoteBookmarksCount > localBookmarksCount
+              );
+              const needPushAfterMerge = Boolean(
+                needReencryptLegacy ||
+                isLocalPosNewer ||
+                isLocalPrefsNewer ||
+                (notesOrBookmarksDiffer && (localNotesCount > 0 || localBookmarksCount > 0))
+              );
+
+              if (needImportRemote) {
                 await this.library.importBook({
                   ...localBook,
                   ...remoteRecord,
                   id
                 });
-                this._clearStaleLocalProgressCache(id, Math.max(remoteRecordUpdated, remoteLastRead));
+                this._clearStaleLocalProgressCache(id, Math.max(remoteRecordUpdated, remoteLastRead, remoteState.positionUpdatedAt, remoteState.prefsUpdatedAt));
                 hasLocalChanges = true;
                 bookMutated = true;
                 stats.updatedRecords++;
                 const updatedBook = await this.library.getBookMetadata(id);
                 if (updatedBook) {
                   nextLocalSig = this._computeLocalBookSig(updatedBook);
-                  if (needReencryptLegacy || (notesOrBookmarksDiffer && (localNotesCount > 0 || localBookmarksCount > 0))) {
+                  if (needPushAfterMerge) {
                     await this.syncSingleBookRecord(id, updatedBook, { skipVaultCheck: true });
                     uploadedRecordIds.push(id);
                     nextRemoteSig = '';

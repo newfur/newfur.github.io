@@ -49,12 +49,18 @@ assert.match(
   '_cleanBookForStorage must guarantee valid hourlyDist object'
 );
 
-// 4. Verify smart progress and stats merge in importBook
+// 4. Verify smart progress and stats merge in importBook (delegated to state.js SSOT)
 const importBookSection = librarySource.split('async importBook')[1].split('async deleteBook')[0];
 assert.match(
   importBookSection,
-  /existingPercent\s*===\s*0\s*&&\s*backupPercent\s*>\s*0/,
-  'importBook must prioritize backup progress when existing progress is 0'
+  /mergeBookReadingStates\(existingBook,\s*backupBook\)/,
+  'importBook must merge progress and per-book prefs via unified mergeBookReadingStates'
+);
+const stateSource = fs.readFileSync('reader/state.js', 'utf8');
+assert.match(
+  stateSource,
+  /localPct\s*===\s*0\s*&&\s*remotePct\s*>\s*0/,
+  'state.js mergeBookReadingStates must prioritize remote progress when local progress is 0'
 );
 assert.match(
   importBookSection,

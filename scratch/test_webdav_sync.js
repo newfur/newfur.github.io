@@ -7,6 +7,8 @@ const path = require('path');
 const fs = require('fs');
 
 // 导入待测模块 (针对 Node.js 环境兼容 export/import)
+const stateCode = fs.readFileSync(path.join(__dirname, '../reader/state.js'), 'utf8')
+  .replace(/\bexport\s+(class|function|async\s+function|const|let|var)\b/g, '$1');
 const cryptoCode = fs.readFileSync(path.join(__dirname, '../reader/crypto.js'), 'utf8')
   .replace(/\bexport\s+(class|function|async\s+function|const|let|var)\b/g, '$1');
 const webdavCode = fs.readFileSync(path.join(__dirname, '../reader/webdav.js'), 'utf8')
@@ -33,10 +35,11 @@ const scriptFn = new Function(
   'scope',
   `
   with (scope) {
+    ${stateCode}
     ${cryptoCode}
     ${webdavCode}
     ${syncCode}
-    return { WebDAVClient, SyncManager, WebDAVVaultCrypto, VaultCryptoError };
+    return { WebDAVClient, SyncManager, WebDAVVaultCrypto, VaultCryptoError, globalPrefs, BookStateManager };
   }
 `
 );
@@ -929,9 +932,9 @@ async function runTests() {
       const sigAfter = syncB._computeLocalBookSig(mutatedBook);
       assert.notStrictEqual(sigBefore, sigAfter, '单书 TTS 语音/倍速变动必须引起 _computeLocalBookSig 变化');
 
-      // 直接验证真实 library.js 的 importBook 在 backupPercent === 0 时也能保留远端字号/行距/TTS 配置且不归零阅读进度
+      // 直接验证真实 library.js 的 importBook 已接入单一数据源 mergeBookReadingStates
       const librarySrc = fs.readFileSync(path.join(__dirname, '../reader/library.js'), 'utf8');
-      assert.ok(librarySrc.includes('BOOK_PREF_KEYS'), 'library.js 应具备单书排版与语音偏好独立合并逻辑');
+      assert.ok(librarySrc.includes('mergeBookReadingStates'), 'library.js 应接入 state.js 单一数据源合并逻辑');
       console.log('✅ 单书与全局字号/行距/字体/主题/TTS 语音/倍速配置同步与旧缓存防护验证通过');
     }
 

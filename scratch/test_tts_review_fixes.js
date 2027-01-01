@@ -517,16 +517,17 @@ assert.match(
   'BookLibrary must provide cleanOrphanedBooks method'
 );
 
-// 6. Verify deleteBookHandler cleans pendingIndexedDBUpdates and localStorage
+// 6. Verify deleteBookHandler cleans pending state buffers and WAL via bookStateManager.discardBook(id)
 assert.match(
   source,
-  /pendingIndexedDBUpdates\.delete\(id\);/,
-  'deleteBookHandler must clean in-flight pendingIndexedDBUpdates'
+  /bookStateManager\.discardBook\(id\);/,
+  'deleteBookHandler must clean in-flight buffers and WAL via bookStateManager.discardBook'
 );
+const stateSource = fs.readFileSync('reader/state.js', 'utf8');
 assert.match(
-  source,
-  /localStorage\.removeItem\(`edgereader_progress_\$\{id\}`\);/,
-  'deleteBookHandler must clean localStorage progress'
+  stateSource,
+  /discardBook\(bookId\)[\s\S]*?_pendingIdbQueue\.delete\(bookId\)[\s\S]*?clearWAL\(bookId\)/,
+  'BookStateManager.discardBook must clear pending IDB queue and WAL'
 );
 assert.match(
   source,
