@@ -34,6 +34,7 @@ const locales = {
 // 2. JS Modules in order
 const modules = [
   'reader/i18n.js',
+  'reader/crypto.js',
   'reader/webdav.js',
   'reader/sync.js',
   'reader/library.js',

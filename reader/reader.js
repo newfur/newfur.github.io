@@ -1357,8 +1357,19 @@ function initUIEventBindings() {
       const webdavSyncModeSelect = document.getElementById('webdav-sync-mode-select');
       const webdavAutosyncOpenCb = document.getElementById('webdav-autosync-open-checkbox');
       const webdavAutosyncProgressCb = document.getElementById('webdav-autosync-progress-checkbox');
+      const webdavEncryptionCb = document.getElementById('webdav-encryption-checkbox');
+      const webdavEncryptionPasswordInput = document.getElementById('webdav-encryption-password-input');
 
       if (storageModeSelect) {
+        const encryptionEnabled = webdavEncryptionCb ? webdavEncryptionCb.checked : false;
+        const encryptionPassword = webdavEncryptionPasswordInput ? webdavEncryptionPasswordInput.value : '';
+        if (storageModeSelect.value === 'webdav' && encryptionEnabled && encryptionPassword.length < 4) {
+          const msg = getMsg('webdav_encryption_password_too_short') || '已启用端到端加密保管，请设置至少 4 位的加密口令。';
+          if (typeof showToast === 'function') showToast(msg, 3500);
+          else alert(msg);
+          if (webdavEncryptionPasswordInput) webdavEncryptionPasswordInput.focus();
+          return;
+        }
         const syncCfg = {
           storageMode: storageModeSelect.value,
           endpoint: webdavEndpointInput ? webdavEndpointInput.value.trim() : '',
@@ -1367,7 +1378,9 @@ function initUIEventBindings() {
           remotePath: webdavRemotepathInput ? webdavRemotepathInput.value.trim() : '/EdgeReader',
           syncMode: webdavSyncModeSelect ? webdavSyncModeSelect.value : 'all',
           autoSyncOnOpen: webdavAutosyncOpenCb ? webdavAutosyncOpenCb.checked : true,
-          autoSyncOnProgress: webdavAutosyncProgressCb ? webdavAutosyncProgressCb.checked : true
+          autoSyncOnProgress: webdavAutosyncProgressCb ? webdavAutosyncProgressCb.checked : true,
+          encryptionEnabled,
+          encryptionPassword
         };
         syncManager.saveConfig(syncCfg).then(() => {
           if (syncManager.isWebDAVEnabled()) {
@@ -2217,8 +2230,28 @@ function initUIEventBindings() {
     const webdavSyncModeSelect = document.getElementById('webdav-sync-mode-select');
     const webdavAutosyncOpenCb = document.getElementById('webdav-autosync-open-checkbox');
     const webdavAutosyncProgressCb = document.getElementById('webdav-autosync-progress-checkbox');
+    const webdavEncryptionCb = document.getElementById('webdav-encryption-checkbox');
+    const webdavEncryptionPanel = document.getElementById('webdav-encryption-panel');
+    const webdavEncryptionPasswordInput = document.getElementById('webdav-encryption-password-input');
+    const webdavEncryptionToggleVis = document.getElementById('webdav-encryption-toggle-vis');
     const webdavTestBtn = document.getElementById('webdav-test-btn');
     const webdavTestResult = document.getElementById('webdav-test-result');
+
+    function updateEncryptionPanelView() {
+      if (webdavEncryptionPanel && webdavEncryptionCb) {
+        webdavEncryptionPanel.style.display = webdavEncryptionCb.checked ? 'flex' : 'none';
+      }
+    }
+
+    if (webdavEncryptionCb) {
+      webdavEncryptionCb.addEventListener('change', updateEncryptionPanelView);
+    }
+    if (webdavEncryptionToggleVis && webdavEncryptionPasswordInput) {
+      webdavEncryptionToggleVis.addEventListener('click', () => {
+        const isHidden = webdavEncryptionPasswordInput.type === 'password';
+        webdavEncryptionPasswordInput.type = isHidden ? 'text' : 'password';
+      });
+    }
 
     function populateSyncForm() {
       const cfg = syncManager.config || {};
@@ -2230,6 +2263,9 @@ function initUIEventBindings() {
       if (webdavSyncModeSelect) webdavSyncModeSelect.value = cfg.syncMode || 'all';
       if (webdavAutosyncOpenCb) webdavAutosyncOpenCb.checked = cfg.autoSyncOnOpen !== false;
       if (webdavAutosyncProgressCb) webdavAutosyncProgressCb.checked = cfg.autoSyncOnProgress !== false;
+      if (webdavEncryptionCb) webdavEncryptionCb.checked = cfg.encryptionEnabled === true;
+      if (webdavEncryptionPasswordInput) webdavEncryptionPasswordInput.value = cfg.encryptionPassword || '';
+      updateEncryptionPanelView();
       updateStorageModeView();
     }
 
@@ -2255,6 +2291,10 @@ function initUIEventBindings() {
     syncManager.addListener((status) => {
       if (syncHeaderBtn) {
         syncHeaderBtn.style.display = (status.storageMode === 'webdav' && syncManager.config.endpoint) ? 'inline-flex' : 'none';
+        const baseTip = getMsg('sync_btn_tooltip') || 'Cloud Sync';
+        syncHeaderBtn.title = status.encryptionEnabled
+          ? `${baseTip} (${getMsg('webdav_encryption_badge') || 'E2EE'})`
+          : baseTip;
       }
 
       if (status.state === 'syncing') {
@@ -2317,6 +2357,18 @@ function initUIEventBindings() {
 
     if (webdavSyncNowBtn) {
       webdavSyncNowBtn.addEventListener('click', async () => {
+        const encryptionEnabled = webdavEncryptionCb ? webdavEncryptionCb.checked : false;
+        const encryptionPassword = webdavEncryptionPasswordInput ? webdavEncryptionPasswordInput.value : '';
+        if (encryptionEnabled && encryptionPassword.length < 4) {
+          if (webdavTestResult) {
+            webdavTestResult.style.display = 'block';
+            webdavTestResult.style.color = '#ff3b30';
+            webdavTestResult.style.background = 'rgba(255, 59, 48, 0.1)';
+            webdavTestResult.textContent = getMsg('webdav_encryption_password_too_short') || '已启用端到端加密保管，请设置至少 4 位的加密口令。';
+          }
+          if (webdavEncryptionPasswordInput) webdavEncryptionPasswordInput.focus();
+          return;
+        }
         const tempConfig = {
           storageMode: storageModeSelect ? storageModeSelect.value : 'webdav',
           endpoint: webdavEndpointInput ? webdavEndpointInput.value.trim() : '',
@@ -2325,7 +2377,9 @@ function initUIEventBindings() {
           remotePath: webdavRemotepathInput ? webdavRemotepathInput.value.trim() : '/EdgeReader',
           syncMode: webdavSyncModeSelect ? webdavSyncModeSelect.value : 'all',
           autoSyncOnOpen: webdavAutosyncOpenCb ? webdavAutosyncOpenCb.checked : true,
-          autoSyncOnProgress: webdavAutosyncProgressCb ? webdavAutosyncProgressCb.checked : true
+          autoSyncOnProgress: webdavAutosyncProgressCb ? webdavAutosyncProgressCb.checked : true,
+          encryptionEnabled,
+          encryptionPassword
         };
         await syncManager.saveConfig(tempConfig);
         try {
@@ -2357,7 +2411,9 @@ function initUIEventBindings() {
           endpoint: webdavEndpointInput ? webdavEndpointInput.value.trim() : '',
           username: webdavUsernameInput ? webdavUsernameInput.value.trim() : '',
           password: webdavPasswordInput ? webdavPasswordInput.value : '',
-          remotePath: webdavRemotepathInput ? webdavRemotepathInput.value.trim() : '/EdgeReader'
+          remotePath: webdavRemotepathInput ? webdavRemotepathInput.value.trim() : '/EdgeReader',
+          encryptionEnabled: webdavEncryptionCb ? webdavEncryptionCb.checked : false,
+          encryptionPassword: webdavEncryptionPasswordInput ? webdavEncryptionPasswordInput.value : ''
         };
 
         if (!testConfig.endpoint) {

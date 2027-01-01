@@ -1097,6 +1097,27 @@
   "webdav_autosync_progress": {
     "message": "阅读翻页与笔记自动静默推送"
   },
+  "webdav_encryption_enable": {
+    "message": "启用端到端加密保管箱 (AES-256-GCM)"
+  },
+  "webdav_encryption_password_label": {
+    "message": "加密保管箱口令"
+  },
+  "webdav_encryption_password_placeholder": {
+    "message": "至少 4 位字符（建议 8 位以上强口令）"
+  },
+  "webdav_encryption_toggle_vis": {
+    "message": "显示 / 隐藏口令"
+  },
+  "webdav_encryption_desc": {
+    "message": "所有电子书原文件、封面、书名、笔记、阅读进度和配置均在本地用 AES-256-GCM 加密后再上传，公共 WebDAV 平台无法窥探任何内容。首次启用时将自动把云端原有明文备份升级为密文。请妥善保管口令，遗忘后无法找回云端数据。"
+  },
+  "webdav_encryption_password_too_short": {
+    "message": "已启用端到端加密保管箱，请设置至少 4 位的加密口令。"
+  },
+  "webdav_encryption_badge": {
+    "message": "已加密"
+  },
   "webdav_test_btn": {
     "message": "测试连接"
   },

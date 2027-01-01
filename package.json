@@ -1,6 +1,6 @@
 {
   "name": "raconteur-reader",
-  "version": "3.5.45",
+  "version": "3.5.46",
   "description": "",
   "main": "service-worker.js",
   "scripts": {
@@ -11,7 +11,7 @@
     "build:ios": "node scratch/build_dist.js && npx cap sync ios",
     "build:ipa": "node scratch/build_ios_ipa.js",
     "bump": "node scratch/bump_version.js",
-    "test": "node scratch/test_tts_review_fixes.js && node scratch/test_backup_records.js && node scratch/test_chapter_navigation_fixes.js && node scratch/test_lockscreen_progress_fixes.js && node scratch/test_webdav_sync.js && node scratch/test_audit_fixes.js && node scratch/test_word_highlight.js"
+    "test": "node scratch/test_tts_review_fixes.js && node scratch/test_backup_records.js && node scratch/test_chapter_navigation_fixes.js && node scratch/test_lockscreen_progress_fixes.js && node scratch/test_webdav_sync.js && node scratch/test_audit_fixes.js && node scratch/test_word_highlight.js && node scratch/test_webdav_encryption.js"
   },
   "keywords": [],
   "author": "",

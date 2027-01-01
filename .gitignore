@@ -15,6 +15,7 @@ scratch/*
 !scratch/test_webdav_sync.js
 !scratch/test_audit_fixes.js
 !scratch/test_word_highlight.js
+!scratch/test_webdav_encryption.js
 www/
 ios/build/
 ios/build_sim/

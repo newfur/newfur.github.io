@@ -2,6 +2,12 @@
 // 云端同步引擎（高性能并行列举 + ETag/签名增量跳过 + 有界并发池 + 严格数据安全保护）
 
 import { WebDAVClient } from './webdav.js';
+import {
+  WebDAVVaultCrypto,
+  VaultCryptoError,
+  isEncryptedJsonEnvelope,
+  isEncryptedBinaryBlob
+} from './crypto.js';
 
 const DEFAULT_SYNC_CONFIG = {
   storageMode: 'local', // 'local' | 'webdav'
@@ -11,7 +17,9 @@ const DEFAULT_SYNC_CONFIG = {
   remotePath: '/EdgeReader',
   syncMode: 'all', // 'all' | 'records_only'
   autoSyncOnOpen: true,
-  autoSyncOnProgress: true
+  autoSyncOnProgress: true,
+  encryptionEnabled: false,
+  encryptionPassword: ''
 };
 
 function safeStorageGet(key) {
@@ -57,6 +65,8 @@ export class SyncManager {
     this._progressDebounceTimers = new Map();
     this._currentlySyncingBookIds = new Set();
     this.remoteBookCache = { updatedAt: 0, books: {} };
+    this._vault = null;
+    this._vaultCacheKey = '';
 
     this._loadSyncConfigSync();
     this._initClient();
@@ -110,6 +120,7 @@ export class SyncManager {
       lastError: this.lastError,
       lastSyncTime: this.lastSyncTime,
       storageMode: this.config.storageMode,
+      encryptionEnabled: this.isEncryptionEnabled(),
       ...extra
     };
     for (const cb of this.listeners) {
@@ -162,6 +173,124 @@ export class SyncManager {
 
   isWebDAVEnabled() {
     return this.config.storageMode === 'webdav' && Boolean(this.config.endpoint && this.client);
+  }
+
+  isEncryptionEnabled() {
+    return Boolean(this.config.encryptionEnabled && this.config.encryptionPassword);
+  }
+
+  _resetVaultCache() {
+    this._vault = null;
+    this._vaultCacheKey = '';
+  }
+
+  _getVaultCacheKey(cfg = this.config, client = this.client) {
+    const ep = (client && client.endpoint) || cfg.endpoint || '';
+    const rp = (client && client.remotePath) || cfg.remotePath || '/EdgeReader';
+    return `${ep}|${rp}|${Boolean(cfg.encryptionEnabled)}|${cfg.encryptionPassword || ''}`;
+  }
+
+  // 解锁或初始化云端加密保管箱 (vault.json)，口令错误或未加密访问加密库时立即拦截
+  async _ensureVaultReady(options = {}) {
+    const client = options.client || this.client;
+    const cfg = options.config || this.config;
+    const isDefault = !options.client && !options.config;
+    if (!client) throw new Error('WebDAV client not initialized');
+
+    const cacheKey = this._getVaultCacheKey(cfg, client);
+    if (isDefault && !options.forceCheck && this._vaultCacheKey === cacheKey) {
+      if (cfg.encryptionEnabled && this._vault) {
+        return { vault: this._vault, justCreated: false };
+      }
+      if (!cfg.encryptionEnabled && this._vault === null) {
+        return { vault: null, justCreated: false };
+      }
+    }
+
+    const remoteVault = await client.getFile('vault.json', 'json');
+    if (remoteVault && typeof remoteVault === 'object' && remoteVault.version === 1) {
+      if (!cfg.encryptionEnabled || !cfg.encryptionPassword) {
+        throw new VaultCryptoError(
+          'VAULT_LOCKED',
+          '检测到云端已启用端到端加密保管箱，请先勾选「启用端到端加密保管」并输入正确的加密口令后再同步。'
+        );
+      }
+      const unlocked = await WebDAVVaultCrypto.unlockVault(cfg.encryptionPassword, remoteVault);
+      if (isDefault) {
+        this._vault = unlocked;
+        this._vaultCacheKey = cacheKey;
+      }
+      return { vault: unlocked, justCreated: false };
+    }
+
+    // 远端尚无 vault.json
+    if (cfg.encryptionEnabled) {
+      if (!cfg.encryptionPassword || cfg.encryptionPassword.length < 4) {
+        throw new VaultCryptoError('PASSWORD_REQUIRED', '已启用端到端加密保管，请设置至少 4 位的加密口令。');
+      }
+      if (options.readOnlyCheck) {
+        return { vault: null, justCreated: false, pendingInit: true };
+      }
+      const { vault, vaultHeader } = await WebDAVVaultCrypto.createVault(cfg.encryptionPassword);
+      await client.putFile('vault.json', vaultHeader, 'application/json');
+      if (isDefault) {
+        this._vault = vault;
+        this._vaultCacheKey = cacheKey;
+      }
+      return { vault, justCreated: true };
+    }
+
+    if (isDefault) {
+      this._vault = null;
+      this._vaultCacheKey = cacheKey;
+    }
+    return { vault: null, justCreated: false };
+  }
+
+  async _putRemoteJson(relativePath, obj) {
+    if (this._vault) {
+      const envelope = await this._vault.encryptJson(obj, relativePath);
+      return this.client.putFile(relativePath, envelope, 'application/json');
+    }
+    return this.client.putFile(relativePath, obj);
+  }
+
+  async _getRemoteJson(relativePath) {
+    const raw = await this.client.getFile(relativePath, 'json');
+    if (raw === null || raw === undefined) return null;
+    if (isEncryptedJsonEnvelope(raw)) {
+      if (!this._vault) {
+        throw new VaultCryptoError(
+          'VAULT_LOCKED',
+          `云端文件 ${relativePath} 已加密，请先启用端到端加密保管并输入正确口令。`
+        );
+      }
+      return this._vault.decryptJson(raw, relativePath);
+    }
+    return raw;
+  }
+
+  async _putRemoteBinary(relativePath, blob) {
+    if (this._vault) {
+      const encBlob = await this._vault.encryptBlob(blob, relativePath);
+      return this.client.putFile(relativePath, encBlob, 'application/octet-stream');
+    }
+    return this.client.putFile(relativePath, blob);
+  }
+
+  async _getRemoteBinary(relativePath) {
+    const rawBlob = await this.client.getFile(relativePath, 'blob');
+    if (!rawBlob) return null;
+    if (await isEncryptedBinaryBlob(rawBlob)) {
+      if (!this._vault) {
+        throw new VaultCryptoError(
+          'VAULT_LOCKED',
+          `云端文件 ${relativePath} 已加密，请先启用端到端加密保管并输入正确口令。`
+        );
+      }
+      return this._vault.decryptBlob(rawBlob, relativePath);
+    }
+    return rawBlob;
   }
 
   _initClient() {
@@ -229,6 +358,7 @@ export class SyncManager {
     if (typeof cleanConfig.remotePath === 'string') cleanConfig.remotePath = cleanConfig.remotePath.trim();
 
     this.config = { ...this.config, ...cleanConfig };
+    this._resetVaultCache();
     this._initClient();
 
     safeStorageSet('edgereader_sync_config', JSON.stringify(this.config));
@@ -251,7 +381,31 @@ export class SyncManager {
       password: cfg.password,
       remotePath: cfg.remotePath || '/EdgeReader'
     });
-    return testClient.testConnection();
+    const baseRes = await testClient.testConnection();
+
+    // 同步校验远端加密保管箱状态与口令（只读校验，不提前写入 vault.json）
+    const vaultCheck = await this._ensureVaultReady({
+      client: testClient,
+      config: cfg,
+      forceCheck: true,
+      readOnlyCheck: true
+    });
+
+    if (vaultCheck.vault) {
+      return {
+        ...baseRes,
+        vaultStatus: 'unlocked',
+        message: `${baseRes.message} · 加密保管箱口令校验通过`
+      };
+    }
+    if (vaultCheck.pendingInit) {
+      return {
+        ...baseRes,
+        vaultStatus: 'pending_init',
+        message: `${baseRes.message} · 首次同步将自动初始化 AES-256-GCM 加密保管箱`
+      };
+    }
+    return baseRes;
   }
 
   // 并行确保远端标准目录骨架就绪（命中 WebDAVClient._ensuredDirs 后 0 次请求）
@@ -312,6 +466,7 @@ export class SyncManager {
     if (!this.isWebDAVEnabled()) return;
 
     try {
+      await this._ensureVaultReady();
       // 并行清理远端文件
       await Promise.allSettled([
         this.client.deleteFile(`records/book_${idStr}.json`),
@@ -320,14 +475,14 @@ export class SyncManager {
       ]);
 
       // 同步更新远端墓碑清单
-      const manifest = (await this.client.getFile('records/sync_manifest.json', 'json')) || {
+      const manifest = (await this._getRemoteJson('records/sync_manifest.json')) || {
         version: '1.0', updatedAt: Date.now(), deletedBookIds: []
       };
       if (!Array.isArray(manifest.deletedBookIds)) manifest.deletedBookIds = [];
       if (!manifest.deletedBookIds.includes(idStr)) {
         manifest.deletedBookIds.push(idStr);
         manifest.updatedAt = Date.now();
-        await this.client.putFile('records/sync_manifest.json', manifest);
+        await this._putRemoteJson('records/sync_manifest.json', manifest);
       }
     } catch (e) {
       console.log('[SyncManager] Failed to sync deleted book to WebDAV:', e);
@@ -371,8 +526,11 @@ export class SyncManager {
     ].join('|');
   }
 
-  async syncSingleBookRecord(bookId, bookData = null) {
+  async syncSingleBookRecord(bookId, bookData = null, options = {}) {
     if (!this.client) return;
+    if (!options.skipVaultCheck) {
+      await this._ensureVaultReady();
+    }
     let book = bookData;
     if (!book) {
       book = await this.library.getBookMetadata(bookId);
@@ -416,11 +574,14 @@ export class SyncManager {
       folder: book.folder || null
     };
 
-    await this.client.putFile(`records/book_${book.id}.json`, payload);
+    await this._putRemoteJson(`records/book_${book.id}.json`, payload);
   }
 
-  async syncSettings() {
+  async syncSettings(options = {}) {
     if (!this.client) return;
+    if (!options.skipVaultCheck) {
+      await this._ensureVaultReady();
+    }
 
     let localUpdatedAt = 0;
     try {
@@ -460,7 +621,7 @@ export class SyncManager {
     } catch (e) {}
 
     // 404 返回 null；非 404 网络/鉴权错误直接抛出，避免把网络瞬断误当成远端无配置
-    const remoteSettings = await this.client.getFile('config/settings.json', 'json');
+    const remoteSettings = await this._getRemoteJson('config/settings.json');
 
     if (remoteSettings && typeof remoteSettings === 'object') {
       const remoteUpdatedAt = Number(remoteSettings.updatedAt) || 0;
@@ -475,18 +636,19 @@ export class SyncManager {
         if (remoteSettings.theme && typeof remoteSettings.theme === 'object') {
           safeStorageSet('theme', JSON.stringify(remoteSettings.theme));
         }
+        let cleanRemoteFolders = remoteSettings.customFolders;
         if (Array.isArray(remoteSettings.customFolders)) {
-          const cleanRemoteFolders = remoteSettings.customFolders.filter(f => !mergedDeletedFolders.includes(f));
+          cleanRemoteFolders = remoteSettings.customFolders.filter(f => !mergedDeletedFolders.includes(f));
           const serialized = JSON.stringify(cleanRemoteFolders);
           safeStorageSet('edgereader_custom_folders', serialized);
           safeStorageSet('custom_folders', serialized);
-          if (deletedChangedRemote) {
-            await this.client.putFile('config/settings.json', {
-              ...remoteSettings,
-              customFolders: cleanRemoteFolders,
-              deletedFolders: mergedDeletedFolders
-            });
-          }
+        }
+        if (deletedChangedRemote || options.forceReencrypt) {
+          await this._putRemoteJson('config/settings.json', {
+            ...remoteSettings,
+            customFolders: cleanRemoteFolders,
+            deletedFolders: mergedDeletedFolders
+          });
         }
         if (remoteSettings.coverWidth) {
           safeStorageSet('coverWidth', remoteSettings.coverWidth);
@@ -498,18 +660,18 @@ export class SyncManager {
           safeStorageSet('aiPromptsTemplates', JSON.stringify(remoteSettings.aiPromptsTemplates));
         }
         safeStorageSet('edgereader_settings_updated_at', String(remoteUpdatedAt));
-      } else if (localUpdatedAt > remoteUpdatedAt || deletedChangedRemote) {
+      } else if (localUpdatedAt > remoteUpdatedAt || deletedChangedRemote || options.forceReencrypt) {
         const localFoldersList = Array.isArray(localSettings.customFolders) ? localSettings.customFolders : [];
         const cleanLocalFolders = localFoldersList.filter(f => !mergedDeletedFolders.includes(f));
         localSettings.customFolders = cleanLocalFolders;
         const serialized = JSON.stringify(cleanLocalFolders);
         safeStorageSet('edgereader_custom_folders', serialized);
         safeStorageSet('custom_folders', serialized);
-        await this.client.putFile('config/settings.json', localSettings);
+        await this._putRemoteJson('config/settings.json', localSettings);
       }
       // remoteUpdatedAt === localUpdatedAt 且墓碑无变更时跳过无意义的 PUT！
     } else {
-      await this.client.putFile('config/settings.json', localSettings);
+      await this._putRemoteJson('config/settings.json', localSettings);
       safeStorageSet('edgereader_settings_updated_at', String(localSettings.updatedAt));
     }
   }
@@ -619,7 +781,8 @@ export class SyncManager {
     this._setState('syncing', null, { downloadingBookId: id });
 
     try {
-      const fileBlob = await this.client.getFile(`books/${id}.bin`, 'blob');
+      await this._ensureVaultReady();
+      const fileBlob = await this._getRemoteBinary(`books/${id}.bin`);
       if (!fileBlob) {
         throw new Error('云端未找到该书籍的实体文件');
       }
@@ -627,15 +790,17 @@ export class SyncManager {
       let bookMeta = await this.library.getBookMetadata(id);
       const existsLocally = Boolean(bookMeta);
       if (!bookMeta) {
-        const record = await this.client.getFile(`records/book_${id}.json`, 'json');
+        const record = await this._getRemoteJson(`records/book_${id}.json`);
         bookMeta = record || { id, title: 'Downloaded Book', format: 'epub' };
       }
 
       if (!bookMeta.cover) {
         try {
-          const coverBlob = await this.client.getFile(`covers/${id}.bin`, 'blob');
+          const coverBlob = await this._getRemoteBinary(`covers/${id}.bin`);
           if (coverBlob) bookMeta.cover = coverBlob;
-        } catch (_) {}
+        } catch (covErr) {
+          if (covErr && covErr.name === 'VaultCryptoError') throw covErr;
+        }
       }
 
       const payload = { ...bookMeta, file: fileBlob, size: fileBlob.size };
@@ -680,17 +845,18 @@ export class SyncManager {
 
     try {
       await this._ensureRemoteDirectories();
+      await this._ensureVaultReady();
       const wantBinary = options.uploadBinary !== false;
       const book = wantBinary ? await this.library.getBook(id) : await this.library.getBookMetadata(id);
       if (!book) throw new Error('本地未找到该书籍');
 
       // 并行上传阅读记录与封面
-      const parallelUploads = [this.syncSingleBookRecord(id, book)];
+      const parallelUploads = [this.syncSingleBookRecord(id, book, { skipVaultCheck: true })];
       if (book.cover) {
         const coverBlob = this._coverToBlob(book.cover);
         if (coverBlob) {
           parallelUploads.push(
-            this.client.putFile(`covers/${id}.bin`, coverBlob).catch(cErr => {
+            this._putRemoteBinary(`covers/${id}.bin`, coverBlob).catch(cErr => {
               console.log(`[SyncManager] Cover upload for book ${id} warning:`, cErr);
             })
           );
@@ -700,12 +866,12 @@ export class SyncManager {
 
       let binaryUploaded = false;
       if (wantBinary && book.file) {
-        await this.client.putFile(`books/${id}.bin`, book.file);
+        await this._putRemoteBinary(`books/${id}.bin`, book.file);
         binaryUploaded = true;
       }
 
       // 读取并合并远端 library.json（404 视为空，非 404 错误直接抛出防止覆盖）
-      let remoteLibrary = await this.client.getFile('library.json', 'json');
+      let remoteLibrary = await this._getRemoteJson('library.json');
       if (!remoteLibrary || !Array.isArray(remoteLibrary.books)) {
         remoteLibrary = { version: '1.0', updatedAt: 0, books: [] };
       }
@@ -728,7 +894,7 @@ export class SyncManager {
         remoteLibrary.books.push(bookMeta);
       }
       remoteLibrary.updatedAt = Date.now();
-      await this.client.putFile('library.json', remoteLibrary);
+      await this._putRemoteJson('library.json', remoteLibrary);
 
       this._updateRemoteBookCache(id, {
         hasRecord: true,
@@ -763,7 +929,7 @@ export class SyncManager {
       return;
     }
 
-    const recordsOnly = options.recordsOnly === true || this.config.syncMode === 'records_only';
+    let recordsOnly = options.recordsOnly === true || this.config.syncMode === 'records_only';
     let hasLocalChanges = false;
 
     try {
@@ -777,14 +943,26 @@ export class SyncManager {
       // 1. 确保远端基础目录存在（已缓存时 0 次网络请求）
       await this._ensureRemoteDirectories();
 
+      // 1.5 校验/解锁或初始化端到端加密保管箱（口令不匹配或未解锁加密库时立即中止，绝不破坏云端数据）
+      const vaultState = await this._ensureVaultReady({ forceCheck: true });
+      const needReencryptLegacy = Boolean(this._vault && (vaultState.justCreated || options.forceReencrypt));
+      if (needReencryptLegacy && this.config.syncMode === 'all') {
+        recordsOnly = false; // 首次开启加密且为完整同步模式时，一并加密历史遗留原书，避免明文残留
+      }
+      const ignoreNonVaultErr = (err) => {
+        if (err && err.name === 'VaultCryptoError') throw err;
+        return null;
+      };
+
       // 2. 并行拉取配置、墓碑清单、书库索引，以及 records/covers/books 目录元数据（全部 1 RTT 并行完成！）
       const [settingsOutcome, manifestRaw, remoteLibraryRaw, localBooks, recordList, coverList, bookBinList] = await Promise.all([
-        this.syncSettings().catch(cfgErr => {
+        this.syncSettings({ skipVaultCheck: true, forceReencrypt: needReencryptLegacy }).catch(cfgErr => {
+          if (cfgErr && cfgErr.name === 'VaultCryptoError') throw cfgErr;
           console.log('[SyncManager] Settings sync failed, continuing:', cfgErr);
           return null;
         }),
-        this.client.getFile('records/sync_manifest.json', 'json'),
-        this.client.getFile('library.json', 'json'),
+        this._getRemoteJson('records/sync_manifest.json'),
+        this._getRemoteJson('library.json'),
         this.library.getAllBooks({ includeFiles: false }),
         this.client.listDir('records').catch(() => null),
         this.client.listDir('covers').catch(() => null),
@@ -808,7 +986,7 @@ export class SyncManager {
       if (localDeletedIds.size !== initialLocalDeletedCount) {
         this._persistDeletedBookIds(localDeletedIds);
       }
-      const manifestDirty = !manifestRaw || manifest.deletedBookIds.length !== initialRemoteDeletedCount;
+      const manifestDirty = !manifestRaw || needReencryptLegacy || manifest.deletedBookIds.length !== initialRemoteDeletedCount;
 
       // 4. 仅对本地真实存在的被删除书籍执行清理（彻底消除每次无变更同步都触发全书架重绘的 Bug）
       const localBookMap = new Map(localBooks.map(b => [String(b.id), b]));
@@ -862,7 +1040,7 @@ export class SyncManager {
         };
       }
 
-      let remoteIndexDirty = !remoteLibraryRaw;
+      let remoteIndexDirty = !remoteLibraryRaw || needReencryptLegacy;
       const nowMs = Date.now();
 
       // 6. 远端独有书籍 -> 拉取至本地（有界并发）
@@ -879,9 +1057,9 @@ export class SyncManager {
 
       await runWithConcurrency(remoteOnlyEntries, 5, async ([remoteId, remoteMeta]) => {
         const [remoteRecord, coverBlob] = await Promise.all([
-          this.client.getFile(`records/book_${remoteId}.json`, 'json').catch(() => null),
+          this._getRemoteJson(`records/book_${remoteId}.json`).catch(ignoreNonVaultErr),
           (!remoteCoversSet || remoteCoversSet.has(`${remoteId}.bin`))
-            ? this.client.getFile(`covers/${remoteId}.bin`, 'blob').catch(() => null)
+            ? this._getRemoteBinary(`covers/${remoteId}.bin`).catch(ignoreNonVaultErr)
             : Promise.resolve(null)
         ]);
 
@@ -891,8 +1069,9 @@ export class SyncManager {
         let fileBlob = null;
         if (!recordsOnly && this.config.syncMode === 'all' && (!remoteBooksSet || remoteBooksSet.has(`${remoteId}.bin`))) {
           try {
-            fileBlob = await this.client.getFile(`books/${remoteId}.bin`, 'blob');
+            fileBlob = await this._getRemoteBinary(`books/${remoteId}.bin`);
           } catch (fErr) {
+            if (fErr && fErr.name === 'VaultCryptoError') throw fErr;
             console.log(`[SyncManager] Failed to fetch book binary for ${remoteId}:`, fErr);
           }
           mergedMeta.file = fileBlob;
@@ -901,8 +1080,19 @@ export class SyncManager {
         await this.library.importBook(mergedMeta);
         hasLocalChanges = true;
 
+        // 首次开启加密保管箱时，把拉取到的历史明文记录/封面/原书立即回写为密文，确保公共网盘零明文残留
+        if (needReencryptLegacy) {
+          await this.syncSingleBookRecord(remoteId, mergedMeta, { skipVaultCheck: true });
+          if (coverBlob) {
+            await this._putRemoteBinary(`covers/${remoteId}.bin`, coverBlob).catch(() => {});
+          }
+          if (fileBlob) {
+            await this._putRemoteBinary(`books/${remoteId}.bin`, fileBlob).catch(() => {});
+          }
+        }
+
         const recMeta = remoteRecordMetaMap.get(`book_${remoteId}.json`);
-        const remoteSig = recMeta ? `${recMeta.etag}|${recMeta.size}|${recMeta.lastModified}` : '';
+        const remoteSig = (!needReencryptLegacy && recMeta) ? `${recMeta.etag}|${recMeta.size}|${recMeta.lastModified}` : '';
         this._updateRemoteBookCache(remoteId, {
           hasRecord: true,
           hasBinary: Boolean(fileBlob || (remoteBooksSet && remoteBooksSet.has(`${remoteId}.bin`)) || this.remoteBookCache.books?.[remoteId]?.hasBinary),
@@ -924,15 +1114,15 @@ export class SyncManager {
       if (localOnlyEntries.length > 0) remoteIndexDirty = true;
 
       await runWithConcurrency(localOnlyEntries, 4, async ([localId, localBook]) => {
-        const tasks = [this.syncSingleBookRecord(localId, localBook)];
+        const tasks = [this.syncSingleBookRecord(localId, localBook, { skipVaultCheck: true })];
 
-        if (localBook.cover && (!remoteCoversSet || !remoteCoversSet.has(`${localId}.bin`))) {
+        if (localBook.cover && (!remoteCoversSet || !remoteCoversSet.has(`${localId}.bin`) || needReencryptLegacy)) {
           const coverBlob = this._coverToBlob(localBook.cover);
           if (coverBlob) {
             tasks.push((async () => {
-              const needUpload = remoteCoversSet ? true : !(await this.client.exists(`covers/${localId}.bin`));
+              const needUpload = needReencryptLegacy || (remoteCoversSet ? true : !(await this.client.exists(`covers/${localId}.bin`)));
               if (needUpload) {
-                await this.client.putFile(`covers/${localId}.bin`, coverBlob);
+                await this._putRemoteBinary(`covers/${localId}.bin`, coverBlob);
                 if (remoteCoversSet) remoteCoversSet.add(`${localId}.bin`);
               }
             })().catch(covErr => {
@@ -943,13 +1133,13 @@ export class SyncManager {
         await Promise.all(tasks);
 
         let hasBinary = remoteBooksSet ? remoteBooksSet.has(`${localId}.bin`) : false;
-        if (!recordsOnly && this.config.syncMode === 'all' && !hasBinary && localBook.hasLocalFile !== false) {
+        if (!recordsOnly && this.config.syncMode === 'all' && (!hasBinary || needReencryptLegacy) && localBook.hasLocalFile !== false) {
           try {
-            const alreadyExists = remoteBooksSet ? false : await this.client.exists(`books/${localId}.bin`);
+            const alreadyExists = needReencryptLegacy ? false : (remoteBooksSet ? false : await this.client.exists(`books/${localId}.bin`));
             if (!alreadyExists) {
               const fullBook = await this.library.getBook(localId);
               if (fullBook && fullBook.file) {
-                await this.client.putFile(`books/${localId}.bin`, fullBook.file);
+                await this._putRemoteBinary(`books/${localId}.bin`, fullBook.file);
                 hasBinary = true;
                 if (remoteBooksSet) remoteBooksSet.add(`${localId}.bin`);
               }
@@ -986,8 +1176,9 @@ export class SyncManager {
         const recMeta = remoteRecordMetaMap.get(`book_${id}.json`);
         const remoteSig = recMeta ? `${recMeta.etag}|${recMeta.size}|${recMeta.lastModified}` : '';
 
-        // 当远端 ETag/size/mtime 与本地签名均未发生变化，且并非同一秒突发写入时，直接跳过 GET！
+        // 当远端 ETag/size/mtime 与本地签名均未发生变化，且并非同一秒突发写入或首次加密迁移时，直接跳过 GET！
         const isSafeToSkipGet = Boolean(
+          !needReencryptLegacy &&
           recMeta &&
           (recMeta.etag || recMeta.size > 0) &&
           cached.recordRemoteSig &&
@@ -1000,7 +1191,7 @@ export class SyncManager {
         let nextRemoteSig = remoteSig;
 
         if (!isSafeToSkipGet) {
-          const remoteRecord = await this.client.getFile(`records/book_${id}.json`, 'json').catch(() => null);
+          const remoteRecord = await this._getRemoteJson(`records/book_${id}.json`).catch(ignoreNonVaultErr);
           if (remoteRecord) {
             const localLastRead = Number(localBook.lastReadAt) || 0;
             const remoteLastRead = Number(remoteRecord.lastReadAt) || 0;
@@ -1024,70 +1215,84 @@ export class SyncManager {
               const updatedBook = await this.library.getBookMetadata(id);
               if (updatedBook) {
                 nextLocalSig = this._computeLocalBookSig(updatedBook);
-                // 若本地也有远端缺失的新笔记/书签，将合并后的结果同步推回云端
-                if (notesOrBookmarksDiffer && (localNotesCount > 0 || localBookmarksCount > 0)) {
-                  await this.syncSingleBookRecord(id, updatedBook);
+                // 若本地也有远端缺失的新笔记/书签，或正在执行首次加密迁移，将合并后的结果同步推回云端
+                if (needReencryptLegacy || (notesOrBookmarksDiffer && (localNotesCount > 0 || localBookmarksCount > 0))) {
+                  await this.syncSingleBookRecord(id, updatedBook, { skipVaultCheck: true });
                   uploadedRecordIds.push(id);
                   nextRemoteSig = '';
                 }
               }
-            } else if (isLocalNewer || (localBook.folder && !remoteRecord.folder) || (remoteRecord.folder || null) !== (localBook.folder || null) || notesOrBookmarksDiffer) {
-              await this.syncSingleBookRecord(id, localBook);
+            } else if (needReencryptLegacy || isLocalNewer || (localBook.folder && !remoteRecord.folder) || (remoteRecord.folder || null) !== (localBook.folder || null) || notesOrBookmarksDiffer) {
+              await this.syncSingleBookRecord(id, localBook, { skipVaultCheck: true });
               uploadedRecordIds.push(id);
               nextRemoteSig = '';
               remoteIndexDirty = true;
             }
           } else {
             // 远端缺少记录文件，主动补传
-            await this.syncSingleBookRecord(id, localBook);
+            await this.syncSingleBookRecord(id, localBook, { skipVaultCheck: true });
             uploadedRecordIds.push(id);
             nextRemoteSig = '';
           }
         }
 
-        // O(1) 双向封面检查与补齐（无需每本书发 PROPFIND exists）
+        // O(1) 双向封面检查与补齐（无需每本书发 PROPFIND exists；首次加密迁移时自动将历史明文封面重传为密文）
         if (!localBook.cover) {
           if (!remoteCoversSet || remoteCoversSet.has(`${id}.bin`)) {
             try {
-              const remoteCoverBlob = await this.client.getFile(`covers/${id}.bin`, 'blob');
+              const remoteCoverBlob = await this._getRemoteBinary(`covers/${id}.bin`);
               if (remoteCoverBlob) {
                 if (typeof this.library.updateBookCover === 'function') {
                   await this.library.updateBookCover(id, remoteCoverBlob);
                 }
                 localBook.cover = remoteCoverBlob;
                 hasLocalChanges = true;
+                if (needReencryptLegacy) {
+                  await this._putRemoteBinary(`covers/${id}.bin`, remoteCoverBlob);
+                }
               }
-            } catch (_) {}
+            } catch (covErr) {
+              if (covErr && covErr.name === 'VaultCryptoError') throw covErr;
+            }
           }
-        } else if (!remoteCoversSet || !remoteCoversSet.has(`${id}.bin`)) {
+        } else if (needReencryptLegacy || !remoteCoversSet || !remoteCoversSet.has(`${id}.bin`)) {
           try {
             const coverBlob = this._coverToBlob(localBook.cover);
             if (coverBlob) {
-              const needUpload = remoteCoversSet ? true : !(await this.client.exists(`covers/${id}.bin`));
+              const needUpload = needReencryptLegacy || (remoteCoversSet ? true : !(await this.client.exists(`covers/${id}.bin`)));
               if (needUpload) {
-                await this.client.putFile(`covers/${id}.bin`, coverBlob);
+                await this._putRemoteBinary(`covers/${id}.bin`, coverBlob);
                 if (remoteCoversSet) remoteCoversSet.add(`${id}.bin`);
               }
             }
           } catch (_) {}
         }
 
-        // O(1) 远端原书二进制检查与补传
+        // O(1) 远端原书二进制检查与补传（首次加密迁移时自动将历史明文原书升级为 EREV1 密文）
         let hasBinary = remoteBooksSet ? remoteBooksSet.has(`${id}.bin`) : Boolean(cached.hasBinary);
-        if (!recordsOnly && this.config.syncMode === 'all' && !hasBinary && localBook.hasLocalFile !== false) {
+        if (!recordsOnly && this.config.syncMode === 'all' && (!hasBinary || needReencryptLegacy)) {
           try {
-            const binExists = remoteBooksSet ? false : await this.client.exists(`books/${id}.bin`);
-            if (!binExists) {
-              const fullBook = await this.library.getBook(id);
-              if (fullBook && fullBook.file) {
-                await this.client.putFile(`books/${id}.bin`, fullBook.file);
+            if (localBook.hasLocalFile !== false) {
+              const binExists = needReencryptLegacy ? false : (remoteBooksSet ? false : await this.client.exists(`books/${id}.bin`));
+              if (!binExists) {
+                const fullBook = await this.library.getBook(id);
+                if (fullBook && fullBook.file) {
+                  await this._putRemoteBinary(`books/${id}.bin`, fullBook.file);
+                  hasBinary = true;
+                  if (remoteBooksSet) remoteBooksSet.add(`${id}.bin`);
+                }
+              } else {
                 hasBinary = true;
-                if (remoteBooksSet) remoteBooksSet.add(`${id}.bin`);
               }
-            } else {
-              hasBinary = true;
+            } else if (needReencryptLegacy && hasBinary) {
+              // 本地仅元数据、远端有历史明文原书 -> 下载并加密回传
+              const rawBin = await this.client.getFile(`books/${id}.bin`, 'blob');
+              if (rawBin && !(await isEncryptedBinaryBlob(rawBin))) {
+                await this._putRemoteBinary(`books/${id}.bin`, rawBin);
+              }
             }
           } catch (binErr) {
+            if (binErr && binErr.name === 'VaultCryptoError') throw binErr;
             console.log(`[SyncManager] Failed to backfill binary for book ${id}:`, binErr);
           }
         }
@@ -1110,8 +1315,8 @@ export class SyncManager {
         }, true);
       });
 
-      // 若本次有上传新记录，用 1 次轻量 listDir('records') 刷新刚刚上传文件的 ETag，让下次同步即刻 0 GET 跳过！
-      if (localOnlyEntries.length > 0 || uploadedRecordIds.length > 0) {
+      // 若本次有上传新记录（或首次加密迁移），用 1 次轻量 listDir('records') 刷新刚刚上传文件的 ETag，让下次同步即刻 0 GET 跳过！
+      if (localOnlyEntries.length > 0 || uploadedRecordIds.length > 0 || needReencryptLegacy) {
         const refreshedRecList = await this.client.listDir('records').catch(() => null);
         if (Array.isArray(refreshedRecList)) {
           for (const item of refreshedRecList) {
@@ -1145,7 +1350,7 @@ export class SyncManager {
 
       const finalWrites = [];
       if (remoteIndexDirty || hasLocalChanges || cleanIndexList.length !== remoteLibrary.books.length) {
-        finalWrites.push(this.client.putFile('library.json', {
+        finalWrites.push(this._putRemoteJson('library.json', {
           version: '1.0',
           updatedAt: Date.now(),
           books: cleanIndexList
@@ -1153,7 +1358,7 @@ export class SyncManager {
       }
       if (manifestDirty) {
         manifest.updatedAt = Date.now();
-        finalWrites.push(this.client.putFile('records/sync_manifest.json', manifest));
+        finalWrites.push(this._putRemoteJson('records/sync_manifest.json', manifest));
       }
       if (finalWrites.length > 0) {
         await Promise.all(finalWrites);

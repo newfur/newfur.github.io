@@ -842,7 +842,7 @@
       <div class="dialog-body" style="overflow-y: auto; max-height: 50vh; font-size: 14px; line-height: 1.5; padding: 5px 0;">
         <div style="font-weight: 600; font-size: 16px; margin-bottom: 5px;" data-i18n="extension_name">Raconteur/读书人</div>
         <div style="color: var(--text-muted); margin-bottom: 15px;">
-          Version: <span id="about-version-display">v3.5.45</span>
+          Version: <span id="about-version-display">v3.5.46</span>
           <span id="about-update-status" style="margin-left: 8px; font-size: 12px;"></span><br>
           <a href="https://newfur.github.io" target="_blank" rel="noopener noreferrer" style="color: var(--primary-color); text-decoration: none; display: inline-block; margin-top: 4px;">https://newfur.github.io</a>
         </div>
@@ -1067,6 +1067,25 @@
               <input type="checkbox" id="webdav-autosync-progress-checkbox" checked>
               <span data-i18n="webdav_autosync_progress">Auto-sync reading progress & notes</span>
             </label>
+          </div>
+
+          <!-- 端到端加密保管箱配置 (Zero-Knowledge AES-256-GCM Vault) -->
+          <div style="margin-top: 4px; padding: 10px; border-radius: 10px; border: 1px solid var(--border-color); background: rgba(52, 199, 89, 0.05); display: flex; flex-direction: column; gap: 6px;">
+            <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; cursor: pointer;">
+              <input type="checkbox" id="webdav-encryption-checkbox">
+              <svg class="svg-icon" style="width: 15px; height: 15px; color: #34c759; flex-shrink: 0;" viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+              <span data-i18n="webdav_encryption_enable">Enable End-to-End Encryption Vault (AES-256-GCM)</span>
+            </label>
+            <div id="webdav-encryption-panel" style="display: none; flex-direction: column; gap: 6px; margin-top: 2px;">
+              <label style="font-size: 12px; font-weight: 500; color: var(--text-color);" data-i18n="webdav_encryption_password_label">Vault Encryption Passphrase</label>
+              <div style="display: flex; gap: 6px; align-items: center;">
+                <input type="password" id="webdav-encryption-password-input" autocomplete="new-password" data-i18n-placeholder="webdav_encryption_password_placeholder" placeholder="At least 4 characters (recommended 8+)" style="flex: 1; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border-color); background-color: var(--surface-color); color: var(--text-color); outline: none; font-size: 13px;">
+                <button id="webdav-encryption-toggle-vis" type="button" class="btn btn-secondary" style="padding: 7px 10px; border-radius: 8px; font-size: 12px; flex-shrink: 0;" data-i18n-title="webdav_encryption_toggle_vis" title="Show / Hide">
+                  <svg class="svg-icon" style="width: 15px; height: 15px;" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                </button>
+              </div>
+              <div style="font-size: 11.5px; color: var(--text-muted); line-height: 1.45;" data-i18n="webdav_encryption_desc">All books, covers, titles, notes, progress and settings are encrypted locally with AES-256-GCM before uploading. Public WebDAV servers cannot read your library. Keep this passphrase safe — lost passphrases cannot be recovered.</div>
+            </div>
           </div>
 
           <div style="display: flex; gap: 8px; margin-top: 4px;">

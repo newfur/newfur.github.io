@@ -1097,6 +1097,27 @@
   "webdav_autosync_progress": {
     "message": "閱讀翻頁與筆記自動靜音推送"
   },
+  "webdav_encryption_enable": {
+    "message": "啟用端對端加密保管箱 (AES-256-GCM)"
+  },
+  "webdav_encryption_password_label": {
+    "message": "加密保管箱口令"
+  },
+  "webdav_encryption_password_placeholder": {
+    "message": "至少 4 位字元（建議 8 位以上強口令）"
+  },
+  "webdav_encryption_toggle_vis": {
+    "message": "顯示 / 隱藏口令"
+  },
+  "webdav_encryption_desc": {
+    "message": "所有電子書原檔案、封面、書名、筆記、閱讀進度與設定均在本地以 AES-256-GCM 加密後再上傳，公共 WebDAV 平台無法窺探任何內容。首次啟用時將自動把雲端原有明文備份升級為密文。請妥善保管口令，遺忘後無法找回雲端資料。"
+  },
+  "webdav_encryption_password_too_short": {
+    "message": "已啟用端對端加密保管箱，請設定至少 4 位的加密口令。"
+  },
+  "webdav_encryption_badge": {
+    "message": "已加密"
+  },
   "webdav_test_btn": {
     "message": "測試連線"
   },

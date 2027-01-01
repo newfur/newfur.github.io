@@ -7,10 +7,12 @@ const path = require('path');
 const fs = require('fs');
 
 // 导入待测模块 (针对 Node.js 环境兼容 export/import)
+const cryptoCode = fs.readFileSync(path.join(__dirname, '../reader/crypto.js'), 'utf8')
+  .replace(/\bexport\s+(class|function|async\s+function|const|let|var)\b/g, '$1');
 const webdavCode = fs.readFileSync(path.join(__dirname, '../reader/webdav.js'), 'utf8')
   .replace(/export\s+class\s+WebDAVClient/g, 'class WebDAVClient');
 const syncCode = fs.readFileSync(path.join(__dirname, '../reader/sync.js'), 'utf8')
-  .replace(/^import\s+.*?from\s+.*?$/gm, '')
+  .replace(/^import\s+[\s\S]*?\s+from\s+['"].+?['"];?/gm, '')
   .replace(/export\s+class\s+SyncManager/g, 'class SyncManager');
 
 const evalScope = {
@@ -19,6 +21,10 @@ const evalScope = {
   clearTimeout,
   Buffer,
   URL,
+  crypto: globalThis.crypto,
+  TextEncoder,
+  TextDecoder,
+  Blob,
   btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
   atob: (b64) => Buffer.from(b64, 'base64').toString('binary')
 };
@@ -27,9 +33,10 @@ const scriptFn = new Function(
   'scope',
   `
   with (scope) {
+    ${cryptoCode}
     ${webdavCode}
     ${syncCode}
-    return { WebDAVClient, SyncManager };
+    return { WebDAVClient, SyncManager, WebDAVVaultCrypto, VaultCryptoError };
   }
 `
 );

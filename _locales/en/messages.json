@@ -1100,6 +1100,27 @@
   "webdav_autosync_progress": {
     "message": "Auto-sync reading progress & notes in background"
   },
+  "webdav_encryption_enable": {
+    "message": "Enable End-to-End Encryption Vault (AES-256-GCM)"
+  },
+  "webdav_encryption_password_label": {
+    "message": "Vault Encryption Passphrase"
+  },
+  "webdav_encryption_password_placeholder": {
+    "message": "At least 4 characters (recommended 8+)"
+  },
+  "webdav_encryption_toggle_vis": {
+    "message": "Show / Hide Passphrase"
+  },
+  "webdav_encryption_desc": {
+    "message": "All books, covers, titles, notes, progress and settings are encrypted locally with AES-256-GCM before uploading. Public WebDAV servers cannot read your library. Keep this passphrase safe — lost passphrases cannot be recovered."
+  },
+  "webdav_encryption_password_too_short": {
+    "message": "Encryption vault is enabled — please enter a passphrase of at least 4 characters."
+  },
+  "webdav_encryption_badge": {
+    "message": "Encrypted"
+  },
   "webdav_test_btn": {
     "message": "Test Connection"
   },
