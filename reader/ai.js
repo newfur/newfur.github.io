@@ -81,6 +81,28 @@ export class AIEngine {
     return Boolean(this._activeController || this._activePort || this._activeRequests.size > 0);
   }
 
+  /**
+   * 判斷目前是否已配置可用的 AI 對話介面（用於在未配置 API 時為思維導圖等能力自動無縫降級至零 Token 離線引擎）
+   */
+  hasUsableChatAPI() {
+    if (this.provider === 'builtin') {
+      return Boolean(this.isSupported);
+    }
+    const trimmedEndpoint = (this.endpoint || '').trim();
+    const isFileProtocol = typeof window !== 'undefined' && window.location && window.location.protocol === 'file:';
+    if (isFileProtocol && !isLocalHostname(trimmedEndpoint)) {
+      return false;
+    }
+    if (this.provider === 'openai') {
+      if (isLocalHostname(trimmedEndpoint)) return true;
+      return Boolean((this.apiKey || '').trim());
+    }
+    if (this.provider === 'ollama') {
+      return true;
+    }
+    return Boolean((this.apiKey || '').trim() || isLocalHostname(trimmedEndpoint));
+  }
+
   abort() {
     if (this._activeController) {
       try { this._activeController.abort(); } catch (_) {}

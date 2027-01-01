@@ -5,6 +5,7 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
 
 const rootDir = path.join(__dirname, '..');
 
@@ -277,7 +278,34 @@ mindmap
   const idxMindmapCheck = readerJs.indexOf('if (isMindmap)');
   const idxMermaidLoad = readerJs.indexOf('await ensureMermaidLibraryLoaded()');
   assert(idxMindmapCheck > 0 && idxMermaidLoad > idxMindmapCheck, 'renderMermaidBlocks must take MindElixir-first path before loading 3.34MB mermaid.min.js');
-  console.log('✅ All layout reflow, smooth chapter transition & MindElixir-first guardrails passed!');
+
+  // Verify 0-Token offline mindmap UX: promoted chip + automatic zero-API fallback
+  const aiJsCode = fs.readFileSync(path.join(rootDir, 'reader/ai.js'), 'utf8')
+    .replace(/import\s+\{[^}]*\}\s+from\s+['"][^'"]+['"];?/g, '')
+    .replace(/export\s+class\s+/g, 'class ');
+  const aiSandbox = {
+    getMsg: (k) => k,
+    URL,
+    console,
+    setTimeout,
+    clearTimeout,
+    window: { location: { protocol: 'https:' } }
+  };
+  vm.createContext(aiSandbox);
+  vm.runInContext(aiJsCode + '\nglobalThis.__AIEngine = AIEngine;', aiSandbox);
+  const aiTest = new aiSandbox.__AIEngine();
+  assert.strictEqual(aiTest.hasUsableChatAPI(), false, 'default unsupported builtin AI must report no usable chat API');
+  aiTest.configure({ provider: 'openai', endpoint: 'https://api.deepseek.com', apiKey: '' });
+  assert.strictEqual(aiTest.hasUsableChatAPI(), false, 'cloud OpenAI provider with empty apiKey must report no usable chat API');
+  aiTest.configure({ provider: 'openai', endpoint: 'http://localhost:1234/v1', apiKey: '' });
+  assert.strictEqual(aiTest.hasUsableChatAPI(), true, 'localhost OpenAI-compatible provider should be usable without apiKey');
+  aiTest.configure({ provider: 'openai', endpoint: 'https://api.deepseek.com', apiKey: 'sk-test' });
+  assert.strictEqual(aiTest.hasUsableChatAPI(), true, 'cloud OpenAI provider with apiKey should be usable');
+
+  assert(readerJs.includes('instant-offline-chip') && readerJs.includes('<span>离线导图</span>'), 'offline mindmap chip must be prominently rendered');
+  assert(readerJs.includes('!ai.hasUsableChatAPI()') && readerJs.includes('buildInstantLocalMindmapReply'), 'mindmap queries without configured API must auto-fallback to 0-token offline mindmap');
+  assert(readerJs.includes('appendOfflineMindmapSwitchBar'), 'offline mindmap bubbles must provide 1-click chapter/book switch bar');
+  console.log('✅ All layout reflow, smooth chapter transition, MindElixir-first & 0-Token fallback guardrails passed!');
 
   console.log('\n🎉 ALL SEARCH / VECTOR / RAG / MINDMAP / LAYOUT TESTS PASSED 100%!');
 })();

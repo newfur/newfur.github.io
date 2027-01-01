@@ -1552,7 +1552,7 @@ function initUIEventBindings() {
     neuralEmbedBtn.addEventListener('click', async () => {
       if (!currentBook || !epubBookData) return;
       if (ai.provider === 'builtin') {
-        showToast('离线量化向量已启用！如需神经语义向量，请先在全局设置配置 OpenAI/SiliconFlow/Ollama API。', 3800);
+        showToast('当前已启用 32x 离线量化搜索向量；此按钮为可选的云端 Embedding API 语义增强（生成零 Token 导图请点底部「⚡ 离线导图」）。', 4200);
         return;
       }
       if (!bookSearchEngine.isReady) {
@@ -11766,6 +11766,16 @@ function initAISuggestions() {
   if (!container) return;
 
   container.innerHTML = '';
+
+  // 将零 Token 离线导图置顶于快捷栏首位，无需配置任何 API 即可一键秒出全书导图
+  const instantMapChip = document.createElement('div');
+  instantMapChip.className = 'ai-suggestion-chip instant-offline-chip';
+  instantMapChip.title = '零 Token 纯本地离线生成思维导图（无需 API 接口，毫秒出图）';
+  instantMapChip.innerHTML = `<svg class="svg-icon" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg><span>离线导图</span>`;
+  instantMapChip.addEventListener('click', () => {
+    triggerInstantLocalMindmap('book');
+  });
+  container.appendChild(instantMapChip);
   
   aiPromptsTemplatesList.forEach((item, index) => {
     const chip = document.createElement('div');
@@ -11806,16 +11816,6 @@ function initAISuggestions() {
     
     container.appendChild(chip);
   });
-  
-  // Add instant 0-token local mindmap quick button before "+"
-  const instantMapChip = document.createElement('div');
-  instantMapChip.className = 'ai-suggestion-chip';
-  instantMapChip.title = '零 Token 秒级离线生成全书结构思维导图（<5ms）';
-  instantMapChip.innerHTML = `<svg class="svg-icon" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg><span>秒级导图</span>`;
-  instantMapChip.addEventListener('click', () => {
-    triggerInstantLocalMindmap('book');
-  });
-  container.appendChild(instantMapChip);
 
   // Add "+" dashed chip at the end
   const addChip = document.createElement('div');
@@ -12286,14 +12286,8 @@ function setAIGeneratingUI(isGenerating) {
   }
 }
 
-// 零 Token 秒級本地離線思維導圖（<5ms，無需網絡 API，1000x 快於 LLM）
-async function triggerInstantLocalMindmap(scope = 'book') {
-  const contentEl = document.getElementById('ai-content');
-  if (!contentEl || !currentBook) return;
-
-  if (!bookSearchEngine.isReady) {
-    await buildBookSearchIndex();
-  }
+// 渲染零 Token 離線思維導圖到指定對話氣泡，並附帶「本章 / 全書」一鍵切換按鈕
+function buildInstantLocalMindmapReply(scope = 'book', fallbackReason = '') {
   const t0 = performance.now();
   const bookTitle = currentBook?.title || document.getElementById('reader-book-title')?.textContent?.trim() || '全书导图';
   const mermaidCode = generateInstantLocalMindmap({
@@ -12304,12 +12298,45 @@ async function triggerInstantLocalMindmap(scope = 'book') {
     scope
   });
   const elapsed = (performance.now() - t0).toFixed(1);
-  const reply = `已通过本地结构索引与关键词聚类 **${elapsed} ms** 极速生成（0 Token，离线可用；双击节点可跳书定位）：\n\n\`\`\`mermaid\n${mermaidCode}\n\`\`\``;
+  const scopeLabel = scope === 'chapter' ? '本章' : '全书';
+  const prefix = fallbackReason
+    ? `${fallbackReason}，已自动切换为 **零 Token 本地离线${scopeLabel}导图**（**${elapsed} ms**，无需 API；双击节点可跳书定位）：`
+    : `已通过本地结构索引与关键词聚类 **${elapsed} ms** 极速生成${scopeLabel}导图（0 Token，离线可用；双击节点可跳书定位）：`;
+  return {
+    elapsed,
+    reply: `${prefix}\n\n\`\`\`mermaid\n${mermaidCode}\n\`\`\``
+  };
+}
+
+function appendOfflineMindmapSwitchBar(assistantBubble, currentScope = 'book') {
+  if (!assistantBubble) return;
+  const bar = document.createElement('div');
+  bar.className = 'instant-mindmap-switch-bar';
+  const altScope = currentScope === 'chapter' ? 'book' : 'chapter';
+  const altLabel = altScope === 'chapter' ? '⚡ 切换为本章离线导图' : '⚡ 切换为全书离线导图';
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'instant-mindmap-switch-btn';
+  btn.textContent = altLabel;
+  btn.addEventListener('click', () => triggerInstantLocalMindmap(altScope));
+  bar.appendChild(btn);
+  assistantBubble.appendChild(bar);
+}
+
+// 零 Token 秒級本地離線思維導圖（<5ms，無需網絡 API，1000x 快於 LLM）
+async function triggerInstantLocalMindmap(scope = 'book') {
+  const contentEl = document.getElementById('ai-content');
+  if (!contentEl || !currentBook) return;
+
+  if (!bookSearchEngine.isReady) {
+    await buildBookSearchIndex();
+  }
+  const { reply } = buildInstantLocalMindmapReply(scope, '');
 
   if (contentEl.querySelectorAll('.ai-chat-group').length === 0) contentEl.innerHTML = '';
   const groupEl = document.createElement('div');
   groupEl.className = 'ai-chat-group';
-  const queryLabel = scope === 'chapter' ? '⚡ 本章秒级思维导图 (0 Token)' : '⚡ 全书秒级思维导图 (0 Token)';
+  const queryLabel = scope === 'chapter' ? '⚡ 本章离线思维导图 (0 Token)' : '⚡ 全书离线思维导图 (0 Token)';
   const userBubble = document.createElement('div');
   userBubble.className = 'ai-chat-bubble user-bubble';
   userBubble.textContent = queryLabel;
@@ -12318,6 +12345,7 @@ async function triggerInstantLocalMindmap(scope = 'book') {
   const assistantBubble = document.createElement('div');
   assistantBubble.className = 'ai-chat-bubble assistant-bubble';
   assistantBubble.innerHTML = formatMarkdown(reply);
+  appendOfflineMindmapSwitchBar(assistantBubble, scope);
   groupEl.appendChild(assistantBubble);
   contentEl.appendChild(groupEl);
   contentEl.scrollTop = contentEl.scrollHeight;
@@ -12326,7 +12354,7 @@ async function triggerInstantLocalMindmap(scope = 'book') {
     chatId: 'chat_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
     query: queryLabel,
     reply,
-    scopeKey: `${scope}:${currentChapterIndex}`
+    scopeKey: `offline:${scope}:${currentChapterIndex}`
   };
   groupEl.setAttribute('data-chat-id', newChat.chatId);
   addDeleteButtonToGroup(groupEl, newChat);
@@ -12680,6 +12708,7 @@ async function sendCustomAIQuery() {
   contentEl.appendChild(groupEl);
   contentEl.scrollTop = contentEl.scrollHeight;
 
+  let activeRagForFallback = null;
   try {
     const bookTitle = document.getElementById('reader-book-title')?.textContent?.trim() || currentBook?.title || '';
 
@@ -12713,6 +12742,30 @@ async function sendCustomAIQuery() {
       queryVectorOverride,
       maxContextChars: ai.provider === 'builtin' ? 3600 : 8500
     });
+    activeRagForFallback = rag;
+
+    // 未配置可用 AI API 時，思維導圖請求（如點擊「本章思維導圖」「全書思維導圖」）直接零延遲無縫降級為本地 0-Token 離線導圖
+    if (rag.isMindmapQuery && typeof ai.hasUsableChatAPI === 'function' && !ai.hasUsableChatAPI()) {
+      const offlineScope = rag.isChapterQuery ? 'chapter' : 'book';
+      const { reply: offlineReply } = buildInstantLocalMindmapReply(offlineScope, '未检测到已配置的 AI 接口');
+      assistantBubble.innerHTML = formatMarkdown(offlineReply);
+      appendOfflineMindmapSwitchBar(assistantBubble, offlineScope);
+      contentEl.scrollTop = contentEl.scrollHeight;
+      const newChat = {
+        chatId: 'chat_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
+        query,
+        reply: offlineReply,
+        scopeKey: `offline:${offlineScope}:${currentChapterIndex}`
+      };
+      groupEl.setAttribute('data-chat-id', newChat.chatId);
+      addDeleteButtonToGroup(groupEl, newChat);
+      try {
+        const updatedChats = await library.saveAIChat(currentBook.id, newChat);
+        currentBook.aiChats = updatedChats;
+      } catch (_) {}
+      renderMermaidBlocks();
+      return;
+    }
 
     // === 修復快取碰撞 Bug：區分章節/頁面/全書作用域，防止在第5章問「總結本章」誤命中第1章緩存！ ===
     const scopeKey = rag.isPageQuery
@@ -12870,6 +12923,27 @@ async function sendCustomAIQuery() {
   } catch (e) {
     if (e && e.name === 'AbortError') {
       assistantBubble.innerHTML += `<div style="margin-top:6px; font-size:12px; color:var(--text-muted);">⏹ 已停止生成</div>`;
+    } else if (activeRagForFallback && activeRagForFallback.isMindmapQuery && bookSearchEngine.isReady) {
+      // 即使已配置遠端/本地 AI 但接口不可達或報錯，思維導圖請求同樣自動無縫降級為本地 0-Token 離線導圖
+      const offlineScope = activeRagForFallback.isChapterQuery ? 'chapter' : 'book';
+      const errBrief = (e && e.message) ? String(e.message).slice(0, 60) : '网络或接口异常';
+      const { reply: offlineReply } = buildInstantLocalMindmapReply(offlineScope, `AI 接口暂不可用（${errBrief}）`);
+      assistantBubble.innerHTML = formatMarkdown(offlineReply);
+      appendOfflineMindmapSwitchBar(assistantBubble, offlineScope);
+      contentEl.scrollTop = contentEl.scrollHeight;
+      const newChat = {
+        chatId: 'chat_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
+        query,
+        reply: offlineReply,
+        scopeKey: `offline:${offlineScope}:${currentChapterIndex}`
+      };
+      groupEl.setAttribute('data-chat-id', newChat.chatId);
+      addDeleteButtonToGroup(groupEl, newChat);
+      try {
+        const updatedChats = await library.saveAIChat(currentBook.id, newChat);
+        currentBook.aiChats = updatedChats;
+      } catch (_) {}
+      renderMermaidBlocks();
     } else {
       assistantBubble.innerHTML = `<span style="color:red;">${getMsg('error_prefix') || 'Error'}: ${escapeHtml(e.message)}</span>`;
     }
