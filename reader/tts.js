@@ -10,12 +10,366 @@ const TTS_UTF8_DECODER = typeof TextDecoder !== 'undefined' ? new TextDecoder('u
 const TTS_ENDS_SENTENCE_RE = /[。！？.!?\r\n][」』”’"'）】〉》\s]*$/;
 const TTS_COMMON_ABBRS_RE = /\b(?:Mr|Mrs|Ms|Dr|Prof|vs|etc|eg|ie|vol|p|pp|Gen|Col|Maj|Capt|Lt|Sgt)$/i;
 
+const TTS_CLEAN_PATTERNS = [
+  /(?:\[\d{1,3}\]|\[\s*注\d*\s*\]|〔注?\d*〕|【注\d*】)/g,
+  /[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]/g,
+  /[\u00b2\u00b3\u00b9\u2070\u2074-\u2079\u2080-\u2089]/g
+];
+
 function cleanTTSSpeakText(rawText) {
   if (!rawText) return '';
   return rawText
-    .replace(/(?:\[\d{1,3}\]|\[\s*注\d*\s*\]|〔注?\d*〕|【注\d*】)/g, '')
-    .replace(/[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]/g, '')
-    .replace(/[\u00b2\u00b3\u00b9\u2070\u2074-\u2079\u2080-\u2089]/g, '');
+    .replace(TTS_CLEAN_PATTERNS[0], '')
+    .replace(TTS_CLEAN_PATTERNS[1], '')
+    .replace(TTS_CLEAN_PATTERNS[2], '');
+}
+
+// 建構朗讀文本與原 DOM 文本的逐字元索引映射（處理註釋角標被剔除後的精準對齊）
+export function buildSpeakTextWithMap(rawText) {
+  if (!rawText) return { speakText: '', map: [] };
+  const len = rawText.length;
+  const skipped = new Uint8Array(len);
+  for (let p = 0; p < TTS_CLEAN_PATTERNS.length; p++) {
+    const re = new RegExp(TTS_CLEAN_PATTERNS[p].source, 'g');
+    let m;
+    while ((m = re.exec(rawText)) !== null) {
+      for (let i = m.index; i < m.index + m[0].length && i < len; i++) {
+        skipped[i] = 1;
+      }
+      if (m[0].length === 0) re.lastIndex++;
+    }
+  }
+  let speakText = '';
+  const map = [];
+  for (let i = 0; i < len; i++) {
+    if (!skipped[i]) {
+      speakText += rawText[i];
+      map.push(i);
+    }
+  }
+  return { speakText, map, skipped };
+}
+
+// 正規化多種來源的 WordBoundary 數組（Edge 原生 JSON / iOS&Android 精簡格式 / 已正規化格式）
+export function normalizeWordBoundaries(rawBoundaries) {
+  if (!Array.isArray(rawBoundaries) || rawBoundaries.length === 0) return [];
+  const out = [];
+  for (let i = 0; i < rawBoundaries.length; i++) {
+    const item = rawBoundaries[i];
+    if (!item || typeof item !== 'object') continue;
+    let start = NaN;
+    let end = NaN;
+    let text = '';
+    if (typeof item.start === 'number' && typeof item.text === 'string') {
+      start = item.start;
+      end = typeof item.end === 'number' ? item.end : start;
+      text = item.text;
+    } else if (typeof item.o === 'number' && typeof item.t === 'string') {
+      start = item.o / 10000000;
+      end = (item.o + (typeof item.d === 'number' ? item.d : 0)) / 10000000;
+      text = item.t;
+    } else if (item.Type === 'WordBoundary' && item.Data) {
+      const o = Number(item.Data.Offset);
+      const d = Number(item.Data.Duration) || 0;
+      const t = item.Data.text && typeof item.Data.text.Text === 'string' ? item.Data.text.Text : '';
+      if (!isNaN(o) && t) {
+        start = o / 10000000;
+        end = (o + d) / 10000000;
+        text = t;
+      }
+    }
+    const trimmed = text.trim();
+    if (!trimmed || isNaN(start) || start < 0) continue;
+    if (isNaN(end) || end < start) end = start;
+    out.push({ start, end, text: trimmed });
+  }
+  if (out.length > 1) {
+    out.sort((a, b) => a.start - b.start);
+  }
+  return out;
+}
+
+// 解析 Edge TTS WebSocket 的 Path:audio.metadata JSON 幀
+export function parseEdgeAudioMetadataFrame(jsonStr, outList = []) {
+  if (!jsonStr || typeof jsonStr !== 'string') return outList;
+  try {
+    const payload = JSON.parse(jsonStr);
+    const metas = payload && Array.isArray(payload.Metadata) ? payload.Metadata : null;
+    if (!metas) return outList;
+    for (let i = 0; i < metas.length; i++) {
+      const m = metas[i];
+      if (!m || m.Type !== 'WordBoundary' || !m.Data) continue;
+      const offset = Number(m.Data.Offset);
+      const duration = Number(m.Data.Duration) || 0;
+      const text = m.Data.text && typeof m.Data.text.Text === 'string' ? m.Data.text.Text.trim() : '';
+      if (!text || isNaN(offset) || offset < 0) continue;
+      const start = offset / 10000000;
+      const end = (offset + Math.max(0, duration)) / 10000000;
+      outList.push({ start, end, text });
+    }
+  } catch (_) {}
+  return outList;
+}
+
+function _normalizeSingleCharForAlign(ch) {
+  const code = ch.charCodeAt(0);
+  // 全形英數轉半形
+  if (code >= 0xFF01 && code <= 0xFF5E) {
+    return String.fromCharCode(code - 0xFEE0).toLowerCase();
+  }
+  if (code === 0x2018 || code === 0x2019 || code === 0x2032) return "'";
+  if (code === 0x201C || code === 0x201D || code === 0x2033) return '"';
+  if (code === 0x2013 || code === 0x2014) return '-';
+  return ch.toLowerCase();
+}
+
+function _normalizeStringForAlign(str) {
+  let res = '';
+  for (let i = 0; i < str.length; i++) {
+    res += _normalizeSingleCharForAlign(str[i]);
+  }
+  return res;
+}
+
+const TTS_ALIGN_SKIP_CHAR_RE = /[\s\p{P}\p{S}]/u;
+
+function _isWordChar(ch) {
+  return !!ch && !TTS_ALIGN_SKIP_CHAR_RE.test(ch);
+}
+
+// 順序游標對齊器：將 Edge TTS 返回的 WordBoundary（無字元偏移）精準對齊至原 DOM 句子文本的 [charStart, charEnd) 區間
+export function alignWordBoundariesToText(domText, rawBoundaries) {
+  if (!domText || !rawBoundaries || rawBoundaries.length === 0) return [];
+  const boundaries = normalizeWordBoundaries(rawBoundaries);
+  if (boundaries.length === 0) return [];
+
+  const { skipped } = buildSpeakTextWithMap(domText);
+  const normDom = _normalizeStringForAlign(domText);
+  const domLen = domText.length;
+
+  const aligned = [];
+  let cursor = 0;
+  let pendingSkipped = [];
+
+  const TTS_GAP_SYMBOL_RE = /[$¥￥€£%℃℉°]/;
+  const isGapTokenChar = (ch) => _isWordChar(ch) || TTS_GAP_SYMBOL_RE.test(ch);
+
+  const flushPendingIntoGap = (gapStart, gapEnd) => {
+    if (pendingSkipped.length === 0) return;
+    // 在兩個已對齊詞之間的未對齊區間中，擷取非標點/非註釋的實體詞元（例如 "$50"、"¥100"、"2026"、"Dr." 被語音口語化展開）
+    let s = gapStart;
+    while (s < gapEnd && (skipped[s] || !isGapTokenChar(domText[s]))) s++;
+    let e = gapEnd;
+    while (e > s && (skipped[e - 1] || !isGapTokenChar(domText[e - 1]))) e--;
+    if (e > s) {
+      const first = pendingSkipped[0];
+      const last = pendingSkipped[pendingSkipped.length - 1];
+      aligned.push({
+        start: first.start,
+        end: Math.max(first.end, last.end),
+        charStart: s,
+        charEnd: e,
+        text: domText.slice(s, e)
+      });
+    }
+    pendingSkipped = [];
+  };
+
+  for (let i = 0; i < boundaries.length; i++) {
+    const wb = boundaries[i];
+    const needle = _normalizeStringForAlign(wb.text);
+    if (!needle) continue;
+
+    while (cursor < domLen && (skipped[cursor] || !_isWordChar(domText[cursor]))) {
+      cursor++;
+    }
+    if (cursor >= domLen) break;
+
+    let matchStart = -1;
+    let matchEnd = -1;
+
+    // 1. 最快路徑：直接在當前游標位置精準匹配（涵蓋 ~95% 情況）
+    if (normDom.startsWith(needle, cursor)) {
+      matchStart = cursor;
+      matchEnd = cursor + needle.length;
+    } else {
+      // 2. 有界前向搜尋（跨過中間標點、空白或口語化略讀詞，防止失配跳到句尾）
+      const lookaheadLimit = Math.min(domLen, cursor + Math.max(40, needle.length * 4));
+      const slice = normDom.slice(cursor, lookaheadLimit);
+      const relIdx = slice.indexOf(needle);
+      if (relIdx !== -1) {
+        matchStart = cursor + relIdx;
+        matchEnd = matchStart + needle.length;
+      } else {
+        // 3. 逐字容錯匹配：處理詞內插入註釋角標（如 "中國[1]人民"）或連字符/標點差異
+        let coreNeedle = '';
+        for (let k = 0; k < needle.length; k++) {
+          if (_isWordChar(needle[k])) coreNeedle += needle[k];
+        }
+        if (coreNeedle.length > 0) {
+          let scanPos = cursor;
+          const scanEnd = Math.min(domLen, cursor + Math.max(24, coreNeedle.length * 3));
+          // 先找首字
+          while (scanPos < scanEnd) {
+            if (!skipped[scanPos] && normDom[scanPos] === coreNeedle[0]) {
+              let p = scanPos + 1;
+              let nk = 1;
+              let gapCount = 0;
+              while (nk < coreNeedle.length && p < domLen && gapCount <= 6) {
+                if (skipped[p] || !_isWordChar(domText[p])) {
+                  p++;
+                  gapCount++;
+                } else if (normDom[p] === coreNeedle[nk]) {
+                  p++;
+                  nk++;
+                  gapCount = 0;
+                } else {
+                  break;
+                }
+              }
+              if (nk === coreNeedle.length) {
+                matchStart = scanPos;
+                matchEnd = p;
+                break;
+              }
+            }
+            scanPos++;
+          }
+        }
+      }
+    }
+
+    if (matchStart !== -1 && matchEnd > matchStart) {
+      const prevEnd = aligned.length > 0 ? aligned[aligned.length - 1].charEnd : 0;
+      if (pendingSkipped.length > 0 && matchStart > prevEnd) {
+        flushPendingIntoGap(prevEnd, matchStart);
+      } else {
+        pendingSkipped = [];
+      }
+      aligned.push({
+        start: wb.start,
+        end: wb.end,
+        charStart: matchStart,
+        charEnd: matchEnd,
+        text: domText.slice(matchStart, matchEnd)
+      });
+      cursor = matchEnd;
+    } else {
+      pendingSkipped.push(wb);
+    }
+  }
+
+  // 若句尾還有未對齊詞（例如句末數字被讀成中文），補齊最後一段實體文本
+  if (pendingSkipped.length > 0 && cursor < domLen) {
+    const prevEnd = aligned.length > 0 ? aligned[aligned.length - 1].charEnd : 0;
+    flushPendingIntoGap(Math.max(prevEnd, cursor), domLen);
+  }
+
+  return aligned;
+}
+
+// 備援逐詞切分與時間加權估算（供 OpenAI / Local TTS 或無 WordBoundary 元數據時使用）
+export function buildEstimatedWordBoundaries(domText, durationSec, langHint = 'zh') {
+  if (!domText || !durationSec || isNaN(durationSec) || durationSec <= 0) return [];
+  const { skipped } = buildSpeakTextWithMap(domText);
+  const rawTokens = [];
+
+  if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+    try {
+      const segmenter = new Intl.Segmenter(langHint || 'zh', { granularity: 'word' });
+      for (const seg of segmenter.segment(domText)) {
+        if (!seg.isWordLike) continue;
+        const start = seg.index;
+        const end = start + seg.segment.length;
+        let allSkipped = true;
+        for (let i = start; i < end; i++) {
+          if (!skipped[i]) { allSkipped = false; break; }
+        }
+        if (!allSkipped) {
+          rawTokens.push({ charStart: start, charEnd: end, text: seg.segment });
+        }
+      }
+    } catch (_) {}
+  }
+
+  if (rawTokens.length === 0) {
+    const tokenRe = /[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*|[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]{1,2}|[\p{L}\p{N}]+/gu;
+    let m;
+    while ((m = tokenRe.exec(domText)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      let allSkipped = true;
+      for (let i = start; i < end; i++) {
+        if (!skipped[i]) { allSkipped = false; break; }
+      }
+      if (!allSkipped) {
+        rawTokens.push({ charStart: start, charEnd: end, text: m[0] });
+      }
+    }
+  }
+
+  if (rawTokens.length === 0) return [];
+
+  // 依據詞長與詞後標點停頓賦予合理權重
+  const weights = new Float64Array(rawTokens.length);
+  let totalWeight = 0;
+  for (let i = 0; i < rawTokens.length; i++) {
+    const tok = rawTokens[i];
+    const isAsciiWord = /^[A-Za-z0-9'’-]+$/.test(tok.text);
+    // 英文單詞約每 3.2 字母相當於 1 個漢字音節時長
+    let w = isAsciiWord ? Math.max(1.0, tok.text.length / 2.8) : Math.max(1.0, tok.text.length);
+    const nextStart = (i + 1 < rawTokens.length) ? rawTokens[i + 1].charStart : domText.length;
+    const trailing = domText.slice(tok.charEnd, nextStart);
+    if (/[。！？.!?\n\r]/.test(trailing)) w += 2.6;
+    else if (/[，；、,;:：]/.test(trailing)) w += 1.3;
+    weights[i] = w;
+    totalWeight += w;
+  }
+
+  if (totalWeight <= 0) return [];
+  const aligned = [];
+  let t = 0;
+  for (let i = 0; i < rawTokens.length; i++) {
+    const segDur = (weights[i] / totalWeight) * durationSec;
+    const start = t;
+    const end = t + segDur;
+    aligned.push({
+      start,
+      end,
+      charStart: rawTokens[i].charStart,
+      charEnd: rawTokens[i].charEnd,
+      text: rawTokens[i].text
+    });
+    t = end;
+  }
+  return aligned;
+}
+
+// O(log N) 二分查找當前播放時間對應的活躍詞索引（在詞間短暫標點停頓期保持當前詞不閃爍）
+export function findActiveWordIndex(alignedWords, currentTimeSec) {
+  if (!alignedWords || alignedWords.length === 0) return -1;
+  const t = (typeof currentTimeSec === 'number' && !isNaN(currentTimeSec)) ? currentTimeSec : 0;
+  // +20ms 微量前瞻補償螢幕刷新延遲，使視覺與聽覺精準鎖定
+  const probe = t + 0.02;
+
+  if (probe < alignedWords[0].start) {
+    // 句首極短前導靜音（<= 0.35s）立即點亮首詞，避免起播瞬間短暫無高亮
+    return alignedWords[0].start <= 0.35 ? 0 : -1;
+  }
+
+  let lo = 0;
+  let hi = alignedWords.length - 1;
+  let ans = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (alignedWords[mid].start <= probe) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return ans;
 }
 
 // 輔助函式：將文字切分為句子，同時避免在英文縮寫、縮寫首字母（如 J. F.）或小數點（如 3.14）處發生錯誤截斷
@@ -159,7 +513,16 @@ export class TTSEngine {
     this.selectedVoice = null;
     this.rate = 1.0;          // 朗讀速度
     this.volume = 1.0;        // 朗讀音量
-    this.highlightStyle = null; // 高亮樣式類別
+    this.highlightStyle = 'highlight-style-theme'; // 默認高亮樣式：跟隨主題螢光筆
+    this.onWordChange = null; // 逐字/逐詞高亮切換回調 (wordEl, sentenceIndex, wordIndex)
+    this._wordHighlightRafId = null;
+    this._activeWordSentenceIndex = -1;
+    this._activeWordIndex = -1;
+    this._activeWordEntries = [];
+    this._wrappedWordSpans = [];
+    this._nativeAudioAnchor = null;
+    this._lastWordScrollTime = 0;
+    this._speechBoundaryMap = null;
     
     // HTML5 Audio 播放隊列與快取
     this.audioCache = new Map(); // index -> { blobUrl, isReady }
@@ -318,7 +681,10 @@ export class TTSEngine {
             }
             const doHighlight = () => {
               const sent = this.sentences[index] || currentSentence;
-              this._highlightSentence(sent);
+              const startAudioTime = (data && typeof data.currentTime === 'number' && data.currentTime >= 0) ? data.currentTime : 0;
+              this._setNativeAudioAnchor(index, startAudioTime, false);
+              const cached = this.audioCache.get(index);
+              this._highlightSentence(sent, cached ? cached.wordBoundaries : null, this._nativeSentenceDuration);
               if (this.onSentenceStart) {
                 this.onSentenceStart(index);
               }
@@ -383,6 +749,26 @@ export class TTSEngine {
     }
 
     this._initVoices();
+
+    // 從後台/鎖屏返回前台時，向原生引擎校準一次硬體播放時間並恢復 60fps 逐詞高亮同步
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && this.isPlaying && !this.isPaused) {
+          if (this._isNativeEngineAvailable() && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.NativeTTS && typeof window.Capacitor.Plugins.NativeTTS.getPlaybackSyncState === 'function') {
+            window.Capacitor.Plugins.NativeTTS.getPlaybackSyncState().then(state => {
+              if (!this.isPlaying || this.isPaused || !state) return;
+              if (typeof state.currentPlayingSentenceIndex === 'number' && state.currentPlayingSentenceIndex === this.currentIndex && typeof state.currentTime === 'number') {
+                this._setNativeAudioAnchor(this.currentIndex, state.currentTime, false);
+                this._syncWordHighlightNow();
+              }
+            }).catch(() => {});
+          }
+          if (this._activeWordEntries.length > 0) {
+            this._startWordHighlightLoop();
+          }
+        }
+      });
+    }
   }
 
   _isNativeEngineAvailable() {
@@ -872,6 +1258,8 @@ export class TTSEngine {
 
   // 2. 將 DOM 容器中的文字節點安全拆分為句子，並包裹成 SPAN
   prepareContainer(containerElement, epubBookData = null) {
+    this._unwrapActiveWordSpans();
+    this._highlightedElements = [];
     this.epubBookData = epubBookData;
     this.container = containerElement;
     this.sentences = [];
@@ -1043,6 +1431,8 @@ export class TTSEngine {
 
   // 無縫切換章節時，將新加載的 DOM element 對應到已預加載的句子對象上
   syncDOM(containerElement, epubBookData = null) {
+    this._unwrapActiveWordSpans();
+    this._highlightedElements = [];
     this.epubBookData = epubBookData;
     this.container = containerElement;
     let sentenceId = 0;
@@ -1671,8 +2061,9 @@ export class TTSEngine {
               dateStr: this._dateToString(),
               fileOnly: useFileOnly
             });
+            const nativeWordBoundaries = normalizeWordBoundaries(result && result.wordBoundaries);
             if (useFileOnly && result && result.filePath) {
-              resolve({ _isFileUrl: true, fileUrl: '', filePath: result.filePath });
+              resolve({ _isFileUrl: true, fileUrl: '', filePath: result.filePath, wordBoundaries: nativeWordBoundaries });
               return;
             }
             // Fallback: Prefer in-memory Base64 Blob when WebKit audio playback is used
@@ -1689,6 +2080,7 @@ export class TTSEngine {
               const blob = base64ToBlob(result.audioBase64, 'audio/mpeg');
               blob.filePath = result.filePath || null;
               blob.audioBase64 = result.audioBase64 || null;
+              blob.wordBoundaries = nativeWordBoundaries;
               resolve(blob);
               return;
             }
@@ -1696,7 +2088,7 @@ export class TTSEngine {
               const fileUrl = window.Capacitor.convertFileSrc
                 ? window.Capacitor.convertFileSrc(result.filePath)
                 : 'file://' + result.filePath;
-              resolve({ _isFileUrl: true, fileUrl: fileUrl, filePath: result.filePath });
+              resolve({ _isFileUrl: true, fileUrl: fileUrl, filePath: result.filePath, wordBoundaries: nativeWordBoundaries });
               return;
             }
           } catch (nativeErr) {
@@ -1726,6 +2118,7 @@ export class TTSEngine {
         const ws = new WebSocket(url);
         activeWs = ws;
         const audioChunks = [];
+        const wordBoundaries = [];
         
         ws.binaryType = 'arraybuffer';
         
@@ -1740,7 +2133,7 @@ export class TTSEngine {
                   audio: {
                     metadataoptions: {
                       sentenceBoundaryEnabled: "false",
-                      wordBoundaryEnabled: "false"
+                      wordBoundaryEnabled: "true"
                     },
                     outputFormat: "audio-24khz-48kbitrate-mono-mp3"
                   }
@@ -1782,7 +2175,9 @@ export class TTSEngine {
                 }
               });
               
-              if (headers["Path"] === "turn.end") {
+              if (headers["Path"] === "audio.metadata") {
+                parseEdgeAudioMetadataFrame(event.data.substring(index + separator.length), wordBoundaries);
+              } else if (headers["Path"] === "turn.end") {
                 ws.close();
               }
             }
@@ -1814,6 +2209,7 @@ export class TTSEngine {
         ws.onclose = () => {
           if (audioChunks.length > 0) {
             const blob = new Blob(audioChunks, { type: 'audio/mpeg' });
+            blob.wordBoundaries = wordBoundaries;
             resolve(blob);
           } else {
             resolve(this._createSilentAudioBlob());
@@ -2043,11 +2439,13 @@ export class TTSEngine {
   }
 
   _saveToCache(index, blobOrFileResult) {
+    const wordBoundaries = normalizeWordBoundaries(blobOrFileResult && blobOrFileResult.wordBoundaries);
     // If native TTS returned a file URL, use it directly (zero-copy, no Blob/DataURL conversion)
     if (blobOrFileResult && blobOrFileResult._isFileUrl) {
       this.audioCache.set(index, {
         blobUrl: blobOrFileResult.fileUrl,
         filePath: blobOrFileResult.filePath, // Store native path for cleanup
+        wordBoundaries: wordBoundaries,
         isReady: true,
         isGroup: false
       });
@@ -2068,6 +2466,7 @@ export class TTSEngine {
           blobUrl: reader.result,
           filePath: filePath,
           audioBase64: audioBase64,
+          wordBoundaries: wordBoundaries,
           isReady: true,
           isGroup: false
         });
@@ -2081,6 +2480,7 @@ export class TTSEngine {
         blobUrl,
         filePath: filePath,
         audioBase64: audioBase64,
+        wordBoundaries: wordBoundaries,
         isReady: true,
         isGroup: false
       });
@@ -2386,7 +2786,9 @@ export class TTSEngine {
             sent.actualDuration = res.duration;
             this._durationVersion++;
           }
-          this._highlightSentence(sent);
+          const startAudioTime = (res && typeof res.currentTime === 'number' && res.currentTime >= 0) ? res.currentTime : 0;
+          this._setNativeAudioAnchor(index, startAudioTime, false);
+          this._highlightSentence(sent, cached.wordBoundaries, this._nativeSentenceDuration);
           if (this.onSentenceStart) {
             this.onSentenceStart(index);
           }
@@ -2572,6 +2974,10 @@ export class TTSEngine {
             const sent = this.sentences[index] || sentence;
             if (sent) {
               sent.actualDuration = audio.duration;
+              // 若使用 OpenAI / Local 等無 WordBoundary 的語音源，取得真實音訊時長後立即補建逐詞高亮
+              if (this.isPlaying && !this.isPaused && this.currentIndex === index && this._activeWordEntries.length === 0) {
+                this._setupWordHighlightingForSentence(sent, cached ? cached.wordBoundaries : null, audio.duration);
+              }
             }
           }
         }
@@ -2994,7 +3400,10 @@ export class TTSEngine {
     // 用於執行高亮與回調的輔助函數（章節切換後需重新讀取句子引用以取得新 DOM 元素）
     const doHighlightAndCallbacks = () => {
       const sent = this.sentences[index] || sentence;
-      this._highlightSentence(sent);
+      const dur = (audio && typeof audio.duration === 'number' && !isNaN(audio.duration) && audio.duration > 0)
+        ? audio.duration
+        : (sent && sent.actualDuration ? sent.actualDuration : 0);
+      this._highlightSentence(sent, cached ? cached.wordBoundaries : null, dur);
       this._updateMediaSession(sent);
       if (this.onSentenceStart) {
         this.onSentenceStart(index);
@@ -3039,11 +3448,7 @@ export class TTSEngine {
     const voice = this.selectedVoice;
     this.nativeQueue.add(index);
 
-    let speakText = sentence.text;
-    // 清除註釋角標編號（例如 [1]、①、¹、〔注1〕等）
-    speakText = speakText.replace(/[\[\(\{〔【](?:[0-9]+|注[0-9]*|[a-zA-Z]+)[\]\)}〕】]/g, '');
-    speakText = speakText.replace(/[①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳]/g, '');
-    speakText = speakText.replace(/[\u00b2\u00b3\u00b9\u2070\u2074-\u2079\u2080-\u2089]/g, '');
+    const { speakText, map: speakCharMap } = buildSpeakTextWithMap(sentence.text || '');
 
     const utterance = new SpeechSynthesisUtterance(speakText);
     if (voice && this.synth) {
@@ -3076,7 +3481,8 @@ export class TTSEngine {
       // 跨章節無縫過渡檢測
       const doNativeHighlight = () => {
         const sent = this.sentences[index] || sentence;
-        this._highlightSentence(sent);
+        this._speechBoundaryMap = { sentenceIndex: index, speakText, map: speakCharMap };
+        this._highlightSentence(sent, null, 0);
         this._updateMediaSession(sent);
         if (this.onSentenceStart) {
           this.onSentenceStart(index);
@@ -3110,6 +3516,25 @@ export class TTSEngine {
         this.nativeQueue.add(nextIndex);
         this._speakNativeSentence(nextIndex);
       }
+    };
+
+    utterance.onboundary = (event) => {
+      if (!this.isPlaying || this.isPaused || this.currentIndex !== index) return;
+      if (event.name && event.name !== 'word') return;
+      if (typeof event.charIndex !== 'number' || event.charIndex < 0) return;
+      const sent = this.sentences[index] || sentence;
+      if (!sent) return;
+      let charStart = event.charIndex;
+      let charLen = (typeof event.charLength === 'number' && event.charLength > 0) ? event.charLength : 0;
+      if (charLen <= 0 && speakText) {
+        const rest = speakText.slice(charStart);
+        const m = rest.match(/^[A-Za-z0-9'’-]+|^[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]|^\S+/);
+        charLen = m ? m[0].length : 1;
+      }
+      const mappedStart = (speakCharMap && charStart < speakCharMap.length) ? speakCharMap[charStart] : charStart;
+      const endPos = Math.min(speakCharMap.length - 1, Math.max(charStart, charStart + charLen - 1));
+      const mappedEnd = (speakCharMap && endPos >= 0 && endPos < speakCharMap.length) ? (speakCharMap[endPos] + 1) : (mappedStart + Math.max(1, charLen));
+      this._highlightWordCharRange(sent, mappedStart, mappedEnd);
     };
 
     utterance.onend = () => {
@@ -4017,10 +4442,16 @@ export class TTSEngine {
 
     // Route B: Native Audio Engine pause
     if (this._isNativeEngineAvailable()) {
+      this._pauseNativeAudioAnchor();
       if (!this._pauseFromNative) {
-        window.Capacitor.Plugins.NativeTTS.pauseNative().catch(() => {});
+        window.Capacitor.Plugins.NativeTTS.pauseNative().then(res => {
+          if (res && typeof res.currentTime === 'number' && this._nativeAudioAnchor && this._nativeAudioAnchor.sentenceIndex === this.currentIndex) {
+            this._nativeAudioAnchor.audioTime = res.currentTime;
+          }
+        }).catch(() => {});
       }
     }
+    this._stopWordHighlightLoop();
 
     // 3. 立即實體暫停所有音訊播放器，消除聲音輸出
     const voice = this.selectedVoice;
@@ -4076,16 +4507,24 @@ export class TTSEngine {
 
       // Route B: Native Audio Engine resume
       if (this._isNativeEngineAvailable()) {
+        this._resumeNativeAudioAnchor();
         if (!this._resumeFromNative) {
           window.Capacitor.Plugins.NativeTTS.resumeNative().then(res => {
             if (res && res.resumed === false) {
               console.warn("[TTS Resume] Native resume reported resumed=false, falling back to _playActiveSentence()");
               this._playActiveSentence();
+            } else if (res && typeof res.currentTime === 'number') {
+              const targetIdx = (typeof res.index === 'number' && res.index >= 0) ? res.index : this.currentIndex;
+              this._setNativeAudioAnchor(targetIdx, res.currentTime, false);
+              this._syncWordHighlightNow();
             }
           }).catch(err => {
             console.warn("[TTS Resume] resumeNative error, falling back to _playActiveSentence()", err);
             this._playActiveSentence();
           });
+        }
+        if (this._activeWordEntries.length > 0) {
+          this._startWordHighlightLoop();
         }
         this._setMediaSessionPlaybackState('playing');
         this._fillPreFetchBuffer();
@@ -4151,6 +4590,9 @@ export class TTSEngine {
               // 但硬體音訊管線仍可能卡頓未啟動！讓 resumeTimeout 在 500ms 時檢查 currentTime 是否真正前進
               this._stopSilenceKeepAlive();
               this._startPolling();
+              if (this._activeWordEntries.length > 0) {
+                this._startWordHighlightLoop();
+              }
               this._updatePositionState();
             }).catch(err => {
               if (hasSettled) return;
@@ -4189,6 +4631,9 @@ export class TTSEngine {
     }
     this._stopSilenceKeepAlive();
     this._stopPolling();
+    this._stopWordHighlightLoop();
+    this._nativeAudioAnchor = null;
+    this._speechBoundaryMap = null;
     
     const isCapacitorApp = typeof window !== 'undefined' && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.NativeTTS;
     if (isCapacitorApp) {
@@ -4278,9 +4723,22 @@ export class TTSEngine {
   }
 
   setRate(rate) {
+    // 變速前先以舊速率快照原生音訊時間錨點，避免倍速切換導致逐詞高亮瞬間跳動
+    if (this._nativeAudioAnchor && !this._nativeAudioAnchor.paused) {
+      const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+      this._nativeAudioAnchor.audioTime += ((now - this._nativeAudioAnchor.wallTime) / 1000) * (this._nativeAudioAnchor.rate || 1.0);
+      this._nativeAudioAnchor.wallTime = now;
+      this._nativeAudioAnchor.rate = rate || 1.0;
+    } else if (this._nativeAudioAnchor) {
+      this._nativeAudioAnchor.rate = rate || 1.0;
+    }
     this.rate = rate;
     if (this._isNativeEngineAvailable()) {
-      window.Capacitor.Plugins.NativeTTS.setRateNative({ rate: this.rate }).catch(() => {});
+      window.Capacitor.Plugins.NativeTTS.setRateNative({ rate: this.rate }).then(res => {
+        if (res && typeof res.currentTime === 'number' && this._nativeAudioAnchor && this._nativeAudioAnchor.sentenceIndex === this.currentIndex) {
+          this._setNativeAudioAnchor(this.currentIndex, res.currentTime, this.isPaused);
+        }
+      }).catch(() => {});
     }
     this.players.forEach(p => {
       try {
@@ -4406,9 +4864,420 @@ export class TTSEngine {
     }
   }
 
-  _highlightSentence(sentence) {
+  _setNativeAudioAnchor(sentenceIndex, audioTime = 0, paused = false) {
+    const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    this._nativeAudioAnchor = {
+      sentenceIndex,
+      audioTime: Math.max(0, Number(audioTime) || 0),
+      wallTime: now,
+      rate: this.rate || 1.0,
+      paused: !!paused
+    };
+  }
+
+  _pauseNativeAudioAnchor() {
+    if (!this._nativeAudioAnchor || this._nativeAudioAnchor.paused) return;
+    const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    this._nativeAudioAnchor.audioTime += ((now - this._nativeAudioAnchor.wallTime) / 1000) * (this._nativeAudioAnchor.rate || 1.0);
+    this._nativeAudioAnchor.wallTime = now;
+    this._nativeAudioAnchor.paused = true;
+  }
+
+  _resumeNativeAudioAnchor() {
+    if (!this._nativeAudioAnchor) return;
+    this._nativeAudioAnchor.wallTime = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    this._nativeAudioAnchor.rate = this.rate || 1.0;
+    this._nativeAudioAnchor.paused = false;
+  }
+
+  _getCurrentPlaybackTimeForWordSync() {
+    if (this._isNativeEngineAvailable()) {
+      const anchor = this._nativeAudioAnchor;
+      if (!anchor) return 0;
+      if (anchor.paused) return anchor.audioTime;
+      const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+      return anchor.audioTime + ((now - anchor.wallTime) / 1000) * (anchor.rate || 1.0);
+    }
+    if (this.currentAudio && typeof this.currentAudio.currentTime === 'number' && !isNaN(this.currentAudio.currentTime)) {
+      return this.currentAudio.currentTime;
+    }
+    return 0;
+  }
+
+  _collectSentenceTextNodes(elements) {
+    const nodes = [];
+    let domText = '';
+    if (!elements || elements.length === 0 || typeof document === 'undefined') {
+      return { domText, nodes };
+    }
+    const showText = (typeof NodeFilter !== 'undefined' && NodeFilter.SHOW_TEXT) ? NodeFilter.SHOW_TEXT : 4;
+    for (let i = 0; i < elements.length; i++) {
+      const root = elements[i];
+      if (!root) continue;
+      if (typeof document.createTreeWalker === 'function') {
+        const walker = document.createTreeWalker(root, showText);
+        let textNode = walker.nextNode();
+        while (textNode) {
+          let skip = false;
+          let p = textNode.parentNode;
+          while (p && p !== root) {
+            if (p.tagName && TTS_SKIP_TAGS.has(p.tagName)) {
+              skip = true;
+              break;
+            }
+            p = p.parentNode;
+          }
+          if (!skip && textNode.nodeValue && textNode.nodeValue.length > 0) {
+            const start = domText.length;
+            domText += textNode.nodeValue;
+            nodes.push({ node: textNode, start, end: domText.length });
+          }
+          textNode = walker.nextNode();
+        }
+      } else {
+        // 輕量備援遞歸（無 TreeWalker 環境）
+        const walk = (n) => {
+          if (n.nodeType === 3) {
+            if (n.nodeValue && n.nodeValue.length > 0) {
+              const start = domText.length;
+              domText += n.nodeValue;
+              nodes.push({ node: n, start, end: domText.length });
+            }
+          } else if (n.nodeType === 1 && !TTS_SKIP_TAGS.has(n.tagName)) {
+            let c = n.firstChild;
+            while (c) {
+              const next = c.nextSibling;
+              walk(c);
+              c = next;
+            }
+          }
+        };
+        walk(root);
+      }
+    }
+    return { domText, nodes };
+  }
+
+  _wrapSentenceWords(sentenceElements, alignedWords) {
+    this._unwrapActiveWordSpans();
+    if (!sentenceElements || sentenceElements.length === 0 || !alignedWords || alignedWords.length === 0) {
+      return [];
+    }
+
+    const { nodes } = this._collectSentenceTextNodes(sentenceElements);
+    if (nodes.length === 0) return [];
+
+    // 單遍按文字節點分組包裹（每個文字節點最多替換一次，絕不破壞嵌套 <em>/<strong>/用戶劃線標籤）
+    const entries = alignedWords.map(w => ({
+      start: w.start,
+      end: w.end,
+      charStart: w.charStart,
+      charEnd: w.charEnd,
+      text: w.text,
+      elements: []
+    }));
+
+    const createdSpans = [];
+    let wordCursor = 0;
+
+    for (let ni = 0; ni < nodes.length; ni++) {
+      const { node, start: nodeStart, end: nodeEnd } = nodes[ni];
+      if (!node.parentNode) continue;
+
+      // 跳過已完全在該文字節點之前的詞
+      while (wordCursor < entries.length && entries[wordCursor].charEnd <= nodeStart) {
+        wordCursor++;
+      }
+
+      // 收集與該文字節點重疊的所有詞切片
+      const slices = [];
+      for (let wi = wordCursor; wi < entries.length; wi++) {
+        const entry = entries[wi];
+        if (entry.charStart >= nodeEnd) break;
+        const localStart = Math.max(0, entry.charStart - nodeStart);
+        const localEnd = Math.min(nodeEnd - nodeStart, entry.charEnd - nodeStart);
+        if (localEnd > localStart) {
+          slices.push({ localStart, localEnd, entryIndex: wi });
+        }
+      }
+
+      if (slices.length === 0) continue;
+
+      const textVal = node.nodeValue;
+      const frag = document.createDocumentFragment();
+      let pos = 0;
+      for (let si = 0; si < slices.length; si++) {
+        const sl = slices[si];
+        if (sl.localStart > pos) {
+          frag.appendChild(document.createTextNode(textVal.slice(pos, sl.localStart)));
+        }
+        const span = document.createElement('span');
+        span.className = 'tts-word';
+        span.setAttribute('data-word-index', String(sl.entryIndex));
+        span.textContent = textVal.slice(sl.localStart, sl.localEnd);
+        frag.appendChild(span);
+        entries[sl.entryIndex].elements.push(span);
+        createdSpans.push(span);
+        pos = sl.localEnd;
+      }
+      if (pos < textVal.length) {
+        frag.appendChild(document.createTextNode(textVal.slice(pos)));
+      }
+      node.parentNode.replaceChild(frag, node);
+    }
+
+    const validEntries = entries.filter(e => e.elements.length > 0);
+    if (validEntries.length === 0) {
+      this._wrappedWordSpans = createdSpans;
+      this._unwrapActiveWordSpans();
+      return [];
+    }
+
+    this._wrappedWordSpans = createdSpans;
+    this._activeWordEntries = validEntries;
+    this._activeWordIndex = -1;
+
+    for (let i = 0; i < sentenceElements.length; i++) {
+      if (sentenceElements[i] && sentenceElements[i].classList) {
+        sentenceElements[i].classList.add('has-word-highlight');
+      }
+    }
+
+    return validEntries;
+  }
+
+  _unwrapActiveWordSpans() {
+    this._stopWordHighlightLoop();
+    const spans = this._wrappedWordSpans;
+    if (spans && spans.length > 0) {
+      const parentsToNormalize = new Set();
+      for (let i = 0; i < spans.length; i++) {
+        const span = spans[i];
+        if (!span) continue;
+        const parent = span.parentNode;
+        if (parent) {
+          while (span.firstChild) {
+            parent.insertBefore(span.firstChild, span);
+          }
+          parent.removeChild(span);
+          parentsToNormalize.add(parent);
+        }
+      }
+      parentsToNormalize.forEach(p => {
+        try {
+          if (typeof p.normalize === 'function') p.normalize();
+        } catch (_) {}
+      });
+    }
+    this._wrappedWordSpans = [];
+    this._activeWordEntries = [];
+    this._activeWordIndex = -1;
+    this._activeWordSentenceIndex = -1;
+  }
+
+  _setupWordHighlightingForSentence(sentence, wordBoundaries = null, durationSec = 0) {
+    if (!sentence) return false;
+    const sentenceElements = (sentence.elements && sentence.elements.length > 0)
+      ? sentence.elements
+      : (sentence.element ? [sentence.element] : []);
+    if (sentenceElements.length === 0) return false;
+
+    const { domText } = this._collectSentenceTextNodes(sentenceElements);
+    if (!domText) return false;
+
+    let aligned = [];
+    if (wordBoundaries && wordBoundaries.length > 0) {
+      aligned = alignWordBoundariesToText(domText, wordBoundaries);
+    }
+    if (aligned.length === 0 && durationSec > 0) {
+      const langHint = (this.selectedVoice && this.selectedVoice.lang) ? this.selectedVoice.lang : (/[\u4e00-\u9fff]/.test(domText) ? 'zh-CN' : 'en-US');
+      aligned = buildEstimatedWordBoundaries(domText, durationSec, langHint);
+    }
+
+    if (aligned.length === 0) return false;
+
+    const entries = this._wrapSentenceWords(sentenceElements, aligned);
+    if (entries.length === 0) return false;
+
+    this._activeWordSentenceIndex = sentence.index;
+    this._syncWordHighlightNow();
+    this._startWordHighlightLoop();
+    return true;
+  }
+
+  // 供系統 Web Speech API onboundary 實時點亮單個詞
+  _highlightWordCharRange(sentence, charStart, charEnd) {
+    if (!sentence || charEnd <= charStart) return;
+    const sentenceElements = (sentence.elements && sentence.elements.length > 0)
+      ? sentence.elements
+      : (sentence.element ? [sentence.element] : []);
+    if (sentenceElements.length === 0) return;
+
+    const entries = this._wrapSentenceWords(sentenceElements, [{
+      start: 0,
+      end: 0,
+      charStart,
+      charEnd,
+      text: ''
+    }]);
+    if (entries.length > 0) {
+      this._activeWordSentenceIndex = sentence.index;
+      this._setActiveWordIndex(0);
+    }
+  }
+
+  _setActiveWordIndex(wordIdx) {
+    if (wordIdx === this._activeWordIndex) return;
+    const styleClass = this.highlightStyle || 'highlight-style-theme';
+
+    // 移除前一個活躍詞的高亮類
+    if (this._activeWordIndex >= 0 && this._activeWordIndex < this._activeWordEntries.length) {
+      const prevEls = this._activeWordEntries[this._activeWordIndex].elements;
+      for (let i = 0; i < prevEls.length; i++) {
+        const el = prevEls[i];
+        if (!el || !el.classList) continue;
+        el.classList.remove('reading-word');
+        for (let j = el.classList.length - 1; j >= 0; j--) {
+          const c = el.classList[j];
+          if (c.startsWith('highlight-style-')) el.classList.remove(c);
+        }
+      }
+    }
+
+    this._activeWordIndex = wordIdx;
+    if (wordIdx < 0 || wordIdx >= this._activeWordEntries.length) return;
+
+    const entry = this._activeWordEntries[wordIdx];
+    const nextEls = entry.elements;
+    for (let i = 0; i < nextEls.length; i++) {
+      const el = nextEls[i];
+      if (!el || !el.classList) continue;
+      el.classList.add('reading-word', styleClass);
+    }
+
+    const primaryWordEl = nextEls[0];
+    if (primaryWordEl) {
+      if (this.onWordChange) {
+        try {
+          this.onWordChange(primaryWordEl, this._activeWordSentenceIndex, wordIdx);
+        } catch (_) {}
+      }
+      // 連續滾動模式下，長句跨屏時平滑跟隨當前活躍詞
+      const now = Date.now();
+      if (now - this._lastWordScrollTime > 350) {
+        this._lastWordScrollTime = now;
+        this._scrollToHighlightTarget(primaryWordEl, true);
+      }
+    }
+  }
+
+  _syncWordHighlightNow() {
+    if (this._activeWordEntries.length === 0) return;
+    const t = this._getCurrentPlaybackTimeForWordSync();
+    const idx = findActiveWordIndex(this._activeWordEntries, t);
+    if (idx >= 0) {
+      this._setActiveWordIndex(idx);
+    }
+  }
+
+  _startWordHighlightLoop() {
+    this._stopWordHighlightLoop();
+    if (!this.isPlaying || this.isPaused || this._activeWordEntries.length === 0) return;
+    if (typeof requestAnimationFrame !== 'function') return;
+
+    const tick = () => {
+      if (!this.isPlaying || this.isPaused || this._activeWordEntries.length === 0) {
+        this._wordHighlightRafId = null;
+        return;
+      }
+      this._syncWordHighlightNow();
+      this._wordHighlightRafId = requestAnimationFrame(tick);
+    };
+    this._wordHighlightRafId = requestAnimationFrame(tick);
+  }
+
+  _stopWordHighlightLoop() {
+    if (this._wordHighlightRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._wordHighlightRafId);
+    }
+    this._wordHighlightRafId = null;
+  }
+
+  // 即時切換高亮樣式（無需拆解重建當前詞級 DOM，0 閃爍切換）
+  updateHighlightStyle(style) {
+    const styleClass = style || 'highlight-style-theme';
+    this.highlightStyle = styleClass;
+
+    const replaceStyleClass = (el) => {
+      if (!el || !el.classList) return;
+      for (let j = el.classList.length - 1; j >= 0; j--) {
+        const c = el.classList[j];
+        if (c.startsWith('highlight-style-')) el.classList.remove(c);
+      }
+      el.classList.add(styleClass);
+    };
+
+    if (this._highlightedElements && this._highlightedElements.length > 0) {
+      for (let i = 0; i < this._highlightedElements.length; i++) {
+        replaceStyleClass(this._highlightedElements[i]);
+      }
+    }
+    if (this._activeWordIndex >= 0 && this._activeWordIndex < this._activeWordEntries.length) {
+      const els = this._activeWordEntries[this._activeWordIndex].elements;
+      for (let i = 0; i < els.length; i++) {
+        replaceStyleClass(els[i]);
+      }
+    }
+  }
+
+  _scrollToHighlightTarget(targetEl, isWordFollow = false) {
+    if (!targetEl || typeof document === 'undefined' || typeof window === 'undefined') return;
+    const isPaginated = document.body && document.body.classList && document.body.classList.contains('layout-paginated');
+    if (isPaginated) return;
+
+    const doScroll = () => {
+      if (!targetEl || !targetEl.isConnected) {
+        if (!isWordFollow) this.isAutoScrolling = false;
+        return;
+      }
+      const rect = targetEl.getBoundingClientRect();
+      const headerHeight = 80;
+      const footerHeight = 80;
+      const isVisible = rect.top >= (headerHeight + 20) && rect.bottom <= (window.innerHeight - footerHeight - 100);
+
+      if (!isVisible) {
+        this.isAutoScrolling = true;
+        if (!isWordFollow) {
+          window.scrollTo({ top: window.scrollY, behavior: 'instant' });
+        }
+        const absoluteY = rect.top + window.scrollY;
+        const targetScrollY = absoluteY - (window.innerHeight / 2) + (rect.height / 2);
+        window.scrollTo({
+          top: targetScrollY,
+          behavior: 'smooth'
+        });
+      } else if (!isWordFollow) {
+        setTimeout(() => {
+          this.isAutoScrolling = false;
+        }, 50);
+      }
+    };
+
+    if (isWordFollow) {
+      doScroll();
+    } else if (typeof requestAnimationFrame === 'function') {
+      this.isAutoScrolling = true;
+      requestAnimationFrame(doScroll);
+    } else {
+      this.isAutoScrolling = true;
+      doScroll();
+    }
+  }
+
+  _highlightSentence(sentence, wordBoundaries = null, durationSec = 0) {
     this._clearHighlight();
-    const styleClass = this.highlightStyle || 'highlight-style-yellow';
+    if (!sentence) return;
+    const styleClass = this.highlightStyle || 'highlight-style-theme';
 
     // 提取需要高亮的目標元素並記錄到 _highlightedElements 實現 O(1) 清除
     let targetEl = null;
@@ -4439,40 +5308,27 @@ export class TTSEngine {
     }
 
     if (!targetEl) return;
-    const isPaginated = document.body.classList.contains('layout-paginated');
-    if (isPaginated) return;
 
-    this.isAutoScrolling = true;
-    const doScroll = () => {
-      if (!targetEl || !targetEl.isConnected) {
-        this.isAutoScrolling = false;
-        return;
+    // 啟用逐字/逐詞精準高亮（優先使用 Edge WordBoundary；無元數據時在取得真實時長後以分詞權重估算）
+    let resolvedBoundaries = wordBoundaries;
+    if ((!resolvedBoundaries || resolvedBoundaries.length === 0) && sentence.index !== undefined) {
+      const cached = this.audioCache.get(sentence.index);
+      if (cached && cached.wordBoundaries && cached.wordBoundaries.length > 0) {
+        resolvedBoundaries = cached.wordBoundaries;
       }
-      window.scrollTo({ top: window.scrollY, behavior: 'instant' });
-      const rect = targetEl.getBoundingClientRect();
-      const headerHeight = 80;
-      const footerHeight = 80;
-      const isVisible = rect.top >= (headerHeight + 20) && rect.bottom <= (window.innerHeight - footerHeight - 100);
-
-      if (!isVisible) {
-        const absoluteY = rect.top + window.scrollY;
-        const targetScrollY = absoluteY - (window.innerHeight / 2) + (rect.height / 2);
-        window.scrollTo({
-          top: targetScrollY,
-          behavior: 'smooth'
-        });
-      } else {
-        setTimeout(() => {
-          this.isAutoScrolling = false;
-        }, 50);
-      }
-    };
-
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(doScroll);
-    } else {
-      doScroll();
     }
+    const resolvedDuration = durationSec || sentence.actualDuration || (this.currentAudio && !isNaN(this.currentAudio.duration) ? this.currentAudio.duration : 0);
+    const voice = this.selectedVoice;
+    const isSystemSpeech = !!(voice && voice.type === 'speechSynthesis');
+
+    if (!isSystemSpeech && ((resolvedBoundaries && resolvedBoundaries.length > 0) || resolvedDuration > 0)) {
+      this._setupWordHighlightingForSentence(sentence, resolvedBoundaries, resolvedDuration);
+    }
+
+    const scrollTarget = (this._activeWordEntries.length > 0 && this._activeWordIndex >= 0 && this._activeWordEntries[this._activeWordIndex].elements[0])
+      ? this._activeWordEntries[this._activeWordIndex].elements[0]
+      : targetEl;
+    this._scrollToHighlightTarget(scrollTarget, false);
   }
 
   async fetchModels(provider, url, apiKey) {
@@ -4515,12 +5371,13 @@ export class TTSEngine {
   }
 
   _clearHighlight() {
+    this._unwrapActiveWordSpans();
     const tracked = this._highlightedElements;
     if (tracked && tracked.length > 0) {
       for (let i = 0; i < tracked.length; i++) {
         const el = tracked[i];
         if (!el || !el.classList) continue;
-        el.classList.remove('reading-sentence');
+        el.classList.remove('reading-sentence', 'has-word-highlight');
         for (let j = el.classList.length - 1; j >= 0; j--) {
           const c = el.classList[j];
           if (c.startsWith('highlight-style-')) el.classList.remove(c);
@@ -4529,7 +5386,7 @@ export class TTSEngine {
       tracked.length = 0;
     } else if (this.container) {
       this.container.querySelectorAll('.reading-sentence').forEach(el => {
-        el.classList.remove('reading-sentence');
+        el.classList.remove('reading-sentence', 'has-word-highlight');
         for (let j = el.classList.length - 1; j >= 0; j--) {
           const c = el.classList[j];
           if (c.startsWith('highlight-style-')) el.classList.remove(c);

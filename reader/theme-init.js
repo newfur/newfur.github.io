@@ -15,9 +15,9 @@
       theme = null;
     }
     if (!theme && window.matchMedia) {
-      theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'mint';
+      theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'ocean';
     }
-    theme = theme || 'mint';
+    theme = theme || 'ocean';
     var themeClass = 'theme-' + theme;
 
     if (document.documentElement) {

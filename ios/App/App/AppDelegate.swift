@@ -875,6 +875,7 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
         let reqQueue = DispatchQueue(label: "com.edgereader.tts.req.\(connectionId)", qos: .userInitiated)
         var audioData = Data()
         audioData.reserveCapacity(65536)
+        var wordBoundaries: [[String: Any]] = []
         var isCompleted = false
 
         var timeoutWorkItem: DispatchWorkItem?
@@ -918,18 +919,18 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                     if fileOnly {
                         do {
                             try audioData.write(to: fileURL)
-                            call.resolve(["filePath": fileURL.path])
+                            call.resolve(["filePath": fileURL.path, "wordBoundaries": wordBoundaries])
                         } catch {
                             let base64 = audioData.base64EncodedString()
-                            call.resolve(["audioBase64": base64])
+                            call.resolve(["audioBase64": base64, "wordBoundaries": wordBoundaries])
                         }
                     } else {
                         let base64 = audioData.base64EncodedString()
                         do {
                             try audioData.write(to: fileURL)
-                            call.resolve(["audioBase64": base64, "filePath": fileURL.path])
+                            call.resolve(["audioBase64": base64, "filePath": fileURL.path, "wordBoundaries": wordBoundaries])
                         } catch {
-                            call.resolve(["audioBase64": base64])
+                            call.resolve(["audioBase64": base64, "wordBoundaries": wordBoundaries])
                         }
                     }
                 } else {
@@ -963,6 +964,29 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                     case .success(let message):
                         switch message {
                         case .string(let str):
+                            if str.contains("Path:audio.metadata"),
+                               let sepRange = str.range(of: "\r\n\r\n") {
+                                let jsonStr = String(str[sepRange.upperBound...])
+                                if let jsonData = jsonStr.data(using: .utf8),
+                                   let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+                                   let metas = obj["Metadata"] as? [[String: Any]] {
+                                    for item in metas {
+                                        guard (item["Type"] as? String) == "WordBoundary",
+                                              let dataObj = item["Data"] as? [String: Any] else { continue }
+                                        let offset = (dataObj["Offset"] as? NSNumber)?.doubleValue ?? 0.0
+                                        let duration = (dataObj["Duration"] as? NSNumber)?.doubleValue ?? 0.0
+                                        let textObj = dataObj["text"] as? [String: Any]
+                                        let wordText = textObj?["Text"] as? String ?? ""
+                                        if !wordText.isEmpty {
+                                            wordBoundaries.append([
+                                                "o": offset,
+                                                "d": duration,
+                                                "t": wordText
+                                            ])
+                                        }
+                                    }
+                                }
+                            }
                             if str.contains("Path:turn.end") {
                                 finishWithSuccess()
                                 return
@@ -993,7 +1017,7 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
         let configMsg = "X-Timestamp:\(dateStr)\r\n" +
             "Content-Type:application/json; charset=utf-8\r\n" +
             "Path:speech.config\r\n\r\n" +
-            "{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}"
+            "{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"true\"},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}"
 
         webSocketTask.send(.string(configMsg)) { error in
             if let error = error {
@@ -1132,7 +1156,8 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                 call.resolve([
                     "success": true,
                     "index": index,
-                    "duration": active.duration
+                    "duration": active.duration,
+                    "currentTime": active.currentTime
                 ])
                 return
             }
@@ -1144,7 +1169,8 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                 call.resolve([
                     "success": true,
                     "index": self.currentPlayingSentenceIndex,
-                    "duration": active.duration
+                    "duration": active.duration,
+                    "currentTime": active.currentTime
                 ])
                 return
             }
@@ -1231,7 +1257,8 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
             call.resolve([
                 "success": true,
                 "index": index,
-                "duration": self.activePlayer?.duration ?? 0
+                "duration": self.activePlayer?.duration ?? 0,
+                "currentTime": self.activePlayer?.currentTime ?? 0.0
             ])
         }
     }
@@ -1382,7 +1409,8 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
 
                 self.notifyListeners("sentenceStarted", data: [
                     "index": newIndex,
-                    "duration": nextPlayer.duration
+                    "duration": nextPlayer.duration,
+                    "currentTime": nextPlayer.currentTime
                 ])
                 self.notifyListeners("sentenceEnded", data: [
                     "index": finishedIndex,
@@ -1427,7 +1455,7 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
             self.preparedPlayer?.pause()
             self.syncNowPlaying(isPlaying: false)
             self.deactivateAudioSession()
-            call.resolve()
+            call.resolve(["currentTime": currentOffset])
         }
     }
 
@@ -1478,7 +1506,7 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                     self.authoritativeNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = targetRate
                     self.startNowPlayingGuardian()
                     self.syncNowPlaying(isPlaying: true)
-                    call.resolve(["resumed": true, "index": self.currentPlayingSentenceIndex])
+                    call.resolve(["resumed": true, "index": self.currentPlayingSentenceIndex, "currentTime": currentOffset])
                     return
                 }
             }
@@ -1507,9 +1535,10 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                     self.syncNowPlaying(isPlaying: true)
                     self.notifyListeners("sentenceStarted", data: [
                         "index": self.currentPlayingSentenceIndex,
-                        "duration": prep.duration
+                        "duration": prep.duration,
+                        "currentTime": prep.currentTime
                     ])
-                    call.resolve(["resumed": true, "index": self.currentPlayingSentenceIndex])
+                    call.resolve(["resumed": true, "index": self.currentPlayingSentenceIndex, "currentTime": prep.currentTime])
                     return
                 }
             }
@@ -1533,7 +1562,7 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                         self.authoritativeNowPlayingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] = targetRate
                         self.startNowPlayingGuardian()
                         self.syncNowPlaying(isPlaying: true)
-                        call.resolve(["resumed": true, "index": self.currentPlayingSentenceIndex])
+                        call.resolve(["resumed": true, "index": self.currentPlayingSentenceIndex, "currentTime": newPlayer.currentTime])
                         return
                     }
                 } catch {
@@ -1610,7 +1639,7 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                 }
                 self.syncNowPlaying(isPlaying: true)
             }
-            call.resolve()
+            call.resolve(["currentTime": self.activePlayer?.currentTime ?? 0.0])
         }
     }
 
@@ -1825,6 +1854,7 @@ public class NativeTTS: CAPPlugin, CAPBridgedPlugin, AVAudioPlayerDelegate, CXCa
                 "currentPlayingSentenceIndex": self.currentPlayingSentenceIndex,
                 "preparedSentenceIndex": self.preparedSentenceIndex,
                 "nativePlayerPlaying": (self.activePlayer?.isPlaying ?? false),
+                "currentTime": (self.activePlayer?.currentTime ?? 0.0),
                 "silencePlayerRunning": false,
                 "playbackState": stateStr,
                 "playbackRate": rate,

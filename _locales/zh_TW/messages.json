@@ -360,6 +360,9 @@
   "tts_highlight_style": {
     "message": "朗讀高亮樣式"
   },
+  "highlight_style_theme": {
+    "message": "跟隨主題螢光筆"
+  },
   "highlight_style_yellow": {
     "message": "黃色螢光筆"
   },

@@ -850,6 +850,19 @@ public class AudioPlayerService extends Service {
         return currentPlaybackRate;
     }
 
+    public double getCurrentPositionSec() {
+        MediaPlayer active = getActivePlayer();
+        if (active != null) {
+            try {
+                int posMs = active.getCurrentPosition();
+                if (posMs >= 0) {
+                    return posMs / 1000.0;
+                }
+            } catch (Exception ignored) {}
+        }
+        return 0.0;
+    }
+
     private void notifySentenceStarted(int index, int durationMs) {
         if (NativeTTS.instance != null) {
             NativeTTS.instance.sendSentenceStarted(index, durationMs / 1000.0);

@@ -223,8 +223,12 @@
   --text-color: #2c3e50;
   --text-muted: #7f8c8d;
   --border-color: rgba(0, 0, 0, 0.08);
-  --primary-color: #2980b9;
-  --primary-hover: #3498db;
+  --primary-color: #2e86de;
+  --primary-hover: #54a0ff;
+  --tts-word-color: #2e86de;
+  --tts-highlighter-bg: rgba(46, 134, 222, 0.28);
+  --tts-highlighter-glow: rgba(46, 134, 222, 0.2);
+  --tts-highlighter-accent: #2e86de;
   --background-color: var(--bg-color);
   --text-primary: var(--text-color);
   --text-secondary: var(--text-muted);
@@ -243,6 +247,10 @@
   --border-color: rgba(0, 0, 0, 0.08);
   --primary-color: #2980b9;
   --primary-hover: #3498db;
+  --tts-word-color: #2980b9;
+  --tts-highlighter-bg: rgba(41, 128, 185, 0.25);
+  --tts-highlighter-glow: rgba(41, 128, 185, 0.18);
+  --tts-highlighter-accent: #2980b9;
   --glass-bg: rgba(255, 255, 255, 0.75);
   --glass-border: rgba(255, 255, 255, 0.4);
   --glass-shadow: rgba(0, 0, 0, 0.06);
@@ -257,6 +265,10 @@
   --border-color: rgba(255, 255, 255, 0.08);
   --primary-color: #0a84ff;
   --primary-hover: #309dff;
+  --tts-word-color: #38a1ff;
+  --tts-highlighter-bg: rgba(10, 132, 255, 0.34);
+  --tts-highlighter-glow: rgba(10, 132, 255, 0.25);
+  --tts-highlighter-accent: #38a1ff;
   --glass-bg: rgba(30, 30, 35, 0.75);
   --glass-border: rgba(255, 255, 255, 0.1);
   --glass-shadow: rgba(0, 0, 0, 0.3);
@@ -271,6 +283,10 @@
   --border-color: rgba(92, 64, 51, 0.1);
   --primary-color: #8c6239;
   --primary-hover: #a17852;
+  --tts-word-color: #b45309;
+  --tts-highlighter-bg: rgba(245, 194, 66, 0.42);
+  --tts-highlighter-glow: rgba(245, 194, 66, 0.28);
+  --tts-highlighter-accent: #d97706;
   --glass-bg: rgba(250, 244, 230, 0.8);
   --glass-border: rgba(92, 64, 51, 0.15);
   --glass-shadow: rgba(92, 64, 51, 0.05);
@@ -285,6 +301,10 @@
   --border-color: rgba(45, 59, 54, 0.08);
   --primary-color: #2e7d32;
   --primary-hover: #4caf50;
+  --tts-word-color: #2e7d32;
+  --tts-highlighter-bg: rgba(76, 175, 80, 0.32);
+  --tts-highlighter-glow: rgba(76, 175, 80, 0.2);
+  --tts-highlighter-accent: #2e7d32;
   --glass-bg: rgba(247, 252, 249, 0.8);
   --glass-border: rgba(45, 59, 54, 0.15);
   --glass-shadow: rgba(45, 59, 54, 0.05);
@@ -299,6 +319,10 @@
   --border-color: rgba(255, 255, 255, 0.15);
   --primary-color: #ffffff;
   --primary-hover: #cccccc;
+  --tts-word-color: #38a1ff;
+  --tts-highlighter-bg: rgba(56, 161, 255, 0.32);
+  --tts-highlighter-glow: rgba(56, 161, 255, 0.24);
+  --tts-highlighter-accent: #38a1ff;
   --glass-bg: rgba(10, 10, 10, 0.85);
   --glass-border: rgba(255, 255, 255, 0.2);
   --glass-shadow: rgba(0, 0, 0, 0.8);
@@ -313,6 +337,10 @@
   --border-color: rgba(74, 44, 44, 0.08);
   --primary-color: #e06c8f;
   --primary-hover: #f082a5;
+  --tts-word-color: #d6336c;
+  --tts-highlighter-bg: rgba(224, 108, 143, 0.30);
+  --tts-highlighter-glow: rgba(224, 108, 143, 0.2);
+  --tts-highlighter-accent: #d6336c;
   --glass-bg: rgba(255, 255, 255, 0.85);
   --glass-border: rgba(224, 108, 143, 0.2);
   --glass-shadow: rgba(224, 108, 143, 0.06);
@@ -327,6 +355,10 @@
   --border-color: rgba(30, 45, 59, 0.08);
   --primary-color: #2e86de;
   --primary-hover: #54a0ff;
+  --tts-word-color: #2e86de;
+  --tts-highlighter-bg: rgba(46, 134, 222, 0.28);
+  --tts-highlighter-glow: rgba(46, 134, 222, 0.2);
+  --tts-highlighter-accent: #2e86de;
   --glass-bg: rgba(255, 255, 255, 0.85);
   --glass-border: rgba(46, 134, 222, 0.2);
   --glass-shadow: rgba(46, 134, 222, 0.06);
@@ -341,6 +373,10 @@
   --border-color: rgba(255, 255, 255, 0.08);
   --primary-color: #61afef;
   --primary-hover: #82bdf0;
+  --tts-word-color: #61afef;
+  --tts-highlighter-bg: rgba(97, 175, 239, 0.30);
+  --tts-highlighter-glow: rgba(97, 175, 239, 0.22);
+  --tts-highlighter-accent: #61afef;
   --glass-bg: rgba(40, 44, 52, 0.8);
   --glass-border: rgba(255, 255, 255, 0.1);
   --glass-shadow: rgba(0, 0, 0, 0.3);
@@ -1039,8 +1075,11 @@ body:not(.layout-paginated) .reader-container {
 }
 
 .font-lxgw .tts-sentence,
+.font-lxgw .tts-word,
 .font-lxgw .reading-sentence,
 .font-lxgw .reading-sentence *,
+.font-lxgw .reading-word,
+.font-lxgw .reading-word *,
 .font-lxgw .highlight-yellow,
 .font-lxgw .highlight-green,
 .font-lxgw .highlight-blue,
@@ -1434,62 +1473,89 @@ body.format-cbz .comic-page {
   z-index: 180;
 }
 
-/* ==================== 5. TTS 句子高亮專屬樣式 ==================== */
+/* ==================== 5. TTS 句子與逐字/逐詞高亮專屬樣式 ==================== */
 /* 朗讀句子的背景高亮與過渡 */
 .tts-sentence {
   border-radius: 4px;
-  transition: background-color 0.25s cubic-bezier(0.4, 0, 0.2, 1), border 0.25s ease, color 0.25s ease;
+  transition: background-color 0.2s cubic-bezier(0.4, 0, 0.2, 1), border 0.2s ease, color 0.2s ease;
   display: inline;
   cursor: pointer;
   -webkit-tap-highlight-color: rgba(0, 0, 0, 0.05);
   font-family: inherit !important;
 }
 
-/* 當前朗讀的句子 - 各式自定義樣式 */
+/* 逐字/逐詞按需包裹容器（零水平位移、快速柔和過渡） */
+.tts-word {
+  display: inline;
+  border-radius: 3px;
+  transition: color 0.1s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+  font-family: inherit !important;
+}
+
+/* 當前朗讀的句子 - 備援整句樣式（當啟用逐字/逐詞高亮時，僅由 .reading-word 承載高亮） */
 .reading-sentence {
   font-family: inherit !important;
 }
 
-.reading-sentence.highlight-style-yellow {
-  background-color: rgba(255, 235, 59, 0.45) !important;
-  box-shadow: 0 0 8px rgba(255, 235, 59, 0.3);
-  border-bottom: 2px solid #fbc02d;
-  font-family: inherit !important;
-}
-
-.reading-sentence.highlight-style-green {
-  background-color: rgba(76, 175, 80, 0.35) !important;
-  box-shadow: 0 0 8px rgba(76, 175, 80, 0.2);
-  border-bottom: 2px solid #388e3c;
-  font-family: inherit !important;
-}
-
-.reading-sentence.highlight-style-blue {
-  background-color: rgba(33, 150, 243, 0.35) !important;
-  box-shadow: 0 0 8px rgba(33, 150, 243, 0.2);
-  border-bottom: 2px solid #1976d2;
-  font-family: inherit !important;
-}
-
-.reading-sentence.highlight-style-underline {
+.reading-sentence.has-word-highlight {
   background-color: transparent !important;
-  border-bottom: 2.5px solid var(--primary-color) !important;
   box-shadow: none !important;
+  border: none !important;
+  border-bottom: none !important;
+}
+
+/* 默認選項：跟隨當前顏色主題的螢光筆色 */
+.reading-sentence:not(.has-word-highlight).highlight-style-theme,
+.reading-word.highlight-style-theme {
+  background-color: var(--tts-highlighter-bg, rgba(46, 134, 222, 0.28)) !important;
+  box-shadow: 0 0 8px var(--tts-highlighter-glow, rgba(46, 134, 222, 0.2)), inset 0 -2px 0 var(--tts-highlighter-accent, #2e86de);
   font-family: inherit !important;
 }
 
-.reading-sentence.highlight-style-border {
+.reading-sentence:not(.has-word-highlight).highlight-style-yellow,
+.reading-word.highlight-style-yellow {
+  background-color: rgba(255, 235, 59, 0.45) !important;
+  box-shadow: 0 0 8px rgba(255, 235, 59, 0.3), inset 0 -2px 0 #fbc02d;
+  font-family: inherit !important;
+}
+
+.reading-sentence:not(.has-word-highlight).highlight-style-green,
+.reading-word.highlight-style-green {
+  background-color: rgba(76, 175, 80, 0.35) !important;
+  box-shadow: 0 0 8px rgba(76, 175, 80, 0.2), inset 0 -2px 0 #388e3c;
+  font-family: inherit !important;
+}
+
+.reading-sentence:not(.has-word-highlight).highlight-style-blue,
+.reading-word.highlight-style-blue {
+  background-color: rgba(33, 150, 243, 0.35) !important;
+  box-shadow: 0 0 8px rgba(33, 150, 243, 0.2), inset 0 -2px 0 #1976d2;
+  font-family: inherit !important;
+}
+
+.reading-sentence:not(.has-word-highlight).highlight-style-underline,
+.reading-word.highlight-style-underline {
   background-color: transparent !important;
-  border: 1.5px dashed var(--primary-color) !important;
+  box-shadow: inset 0 -2.5px 0 var(--tts-word-color, var(--primary-color)) !important;
+  font-family: inherit !important;
+}
+
+.reading-sentence:not(.has-word-highlight).highlight-style-border,
+.reading-word.highlight-style-border {
+  background-color: transparent !important;
+  outline: 1.5px dashed var(--tts-word-color, var(--primary-color)) !important;
+  outline-offset: 1px;
   border-radius: 4px;
   box-shadow: none !important;
   font-family: inherit !important;
 }
 
-.reading-sentence.highlight-style-text {
+/* 默認選項：僅文字着色（零字寬抖動，清晰高對比） */
+.reading-sentence:not(.has-word-highlight).highlight-style-text,
+.reading-word.highlight-style-text {
   background-color: transparent !important;
-  color: var(--primary-color) !important;
-  font-weight: 600;
+  color: var(--tts-word-color, var(--primary-color)) !important;
+  text-shadow: 0 0 0.01px currentColor;
   box-shadow: none !important;
   border-bottom: none !important;
   font-family: inherit !important;

@@ -360,6 +360,9 @@
   "tts_highlight_style": {
     "message": "Speech Highlight Style"
   },
+  "highlight_style_theme": {
+    "message": "Theme Highlighter"
+  },
   "highlight_style_yellow": {
     "message": "Yellow Highlight"
   },

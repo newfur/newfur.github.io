@@ -382,9 +382,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   } catch (e) {}
   if (!initialTheme && window.matchMedia) {
-    initialTheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'mint';
+    initialTheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'ocean';
   }
-  initialTheme = initialTheme || 'mint';
+  initialTheme = initialTheme || 'ocean';
   applyThemeToDOM(initialTheme);
 
   // 與 chrome.storage.local 保持同步與校準（支援擴充功能環境）
@@ -401,7 +401,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
       chrome.storage.local.get(['theme'], (res) => {
         if (!res.theme) {
-          const newTheme = e.matches ? 'dark' : 'mint';
+          const newTheme = e.matches ? 'dark' : 'ocean';
           applyThemeToDOM(newTheme);
         }
       });
@@ -1847,6 +1847,37 @@ function initUIEventBindings() {
     updatePlayPauseButtonIcon();
   };
 
+  const ensureElementVisibleInPaginatedMode = (targetEl) => {
+    if (!targetEl || !document.body.classList.contains('layout-paginated')) return;
+    const rect = targetEl.getBoundingClientRect();
+    const content = document.getElementById('book-content');
+    if (!content) return;
+    const contentRect = content.getBoundingClientRect();
+    const { containerWidth, columnGap } = getPaginatedPagesInfo();
+
+    if (containerWidth > 0) {
+      const relativeLeft = rect.left - contentRect.left;
+      const halfGap = columnGap > 0 ? columnGap / 2 : 5;
+      const pageIndex = Math.floor((relativeLeft + halfGap) / (containerWidth + columnGap));
+      if (pageIndex >= 0 && pageIndex !== currentPageIndex) {
+        if (pendingGoToLastPageTimeout) {
+          clearTimeout(pendingGoToLastPageTimeout);
+          pendingGoToLastPageTimeout = null;
+        }
+        pendingGoToLastPage = false;
+
+        isTTSAutoPageTurning = true;
+        currentPageIndex = pageIndex;
+        updatePageTranslate();
+        isTTSAutoPageTurning = false;
+      }
+    }
+  };
+
+  tts.onWordChange = (wordEl) => {
+    ensureElementVisibleInPaginatedMode(wordEl);
+  };
+
   tts.onSentenceStart = (index) => {
     // 同步播放按鈕狀態
     updatePlayPauseButtonIcon();
@@ -1878,29 +1909,7 @@ function initUIEventBindings() {
     if (document.body.classList.contains('layout-paginated')) {
       const sentence = tts.sentences[index];
       if (sentence && sentence.element) {
-        const rect = sentence.element.getBoundingClientRect();
-        const content = document.getElementById('book-content');
-        const contentRect = content.getBoundingClientRect();
-        const { containerWidth, columnGap } = getPaginatedPagesInfo();
-        
-        if (containerWidth > 0) {
-          const relativeLeft = rect.left - contentRect.left;
-          const halfGap = columnGap > 0 ? columnGap / 2 : 5;
-          // 計算該句子在哪個頁面
-          const pageIndex = Math.floor((relativeLeft + halfGap) / (containerWidth + columnGap));
-          if (pageIndex !== currentPageIndex) {
-            if (pendingGoToLastPageTimeout) {
-              clearTimeout(pendingGoToLastPageTimeout);
-              pendingGoToLastPageTimeout = null;
-            }
-            pendingGoToLastPage = false;
-            
-            isTTSAutoPageTurning = true;
-            currentPageIndex = pageIndex;
-            updatePageTranslate();
-            isTTSAutoPageTurning = false;
-          }
-        }
+        ensureElementVisibleInPaginatedMode(sentence.element);
       }
     }
   };
@@ -7439,7 +7448,7 @@ function initThemeAndStyles() {
       return res[key] !== undefined ? res[key] : defaultVal;
     };
 
-    const resolvedTheme = getPref('theme', 'mint');
+    const resolvedTheme = getPref('theme', 'ocean');
     const resolvedFontFamily = getPref('fontFamily', 'font-lxgw');
     const resolvedFontSize = getPref('fontSize', 19);
     const resolvedLineHeight = getPref('lineHeight', 1.5);
@@ -7478,8 +7487,8 @@ function initThemeAndStyles() {
     document.getElementById('tts-speed-val').textContent = `${savedRate.toFixed(1)}x`;
 
 
-    // 朗讀高亮樣式
-    const highlightStyle = res.ttsHighlightStyle || 'highlight-style-yellow';
+    // 朗讀高亮樣式（默認：跟隨主題螢光筆）
+    const highlightStyle = res.ttsHighlightStyle || 'highlight-style-theme';
     tts.highlightStyle = highlightStyle;
     document.getElementById('tts-highlight-style-select').value = highlightStyle;
     
@@ -7856,13 +7865,16 @@ function updatePageTextureTranslate() {
 }
 
 function setTtsHighlightStyle(style) {
-  tts.highlightStyle = style;
   chrome.storage.local.set({ ttsHighlightStyle: style });
-  
-  if (tts.isPlaying && tts.sentences.length > 0) {
-    const current = tts.sentences[tts.currentIndex];
-    if (current) {
-      tts._highlightSentence(current);
+  if (typeof tts.updateHighlightStyle === 'function') {
+    tts.updateHighlightStyle(style);
+  } else {
+    tts.highlightStyle = style;
+    if (tts.isPlaying && tts.sentences.length > 0) {
+      const current = tts.sentences[tts.currentIndex];
+      if (current) {
+        tts._highlightSentence(current);
+      }
     }
   }
 }

@@ -17,7 +17,10 @@ import android.util.Log;
 
 import androidx.activity.result.ActivityResult;
 
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
+import org.json.JSONArray;
+import org.json.JSONObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
@@ -250,6 +253,7 @@ public class NativeTTS extends Plugin {
                 .build();
 
         ByteArrayOutputStream audioStream = new ByteArrayOutputStream();
+        JSArray wordBoundaries = new JSArray();
         AtomicBoolean isCompleted = new AtomicBoolean(false);
 
         Runnable timeoutRunnable = () -> {
@@ -280,6 +284,7 @@ public class NativeTTS extends Plugin {
                     String base64Audio = Base64.encodeToString(audioData, Base64.NO_WRAP);
                     JSObject ret = new JSObject();
                     ret.put("audioBase64", base64Audio);
+                    ret.put("wordBoundaries", wordBoundaries);
 
                     // Cache audio bytes directly to local storage for Route B instant playback
                     try {
@@ -319,7 +324,7 @@ public class NativeTTS extends Plugin {
                         "X-Timestamp:" + dateStr + "\r\n" +
                         "Content-Type:application/json; charset=utf-8\r\n" +
                         "Path:speech.config\r\n\r\n" +
-                        "{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}";
+                        "{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"true\"},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}";
                 webSocket.send(configMsg);
 
                 // Send SSML message
@@ -344,6 +349,33 @@ public class NativeTTS extends Plugin {
 
             @Override
             public void onMessage(WebSocket webSocket, String text) {
+                if (text.contains("Path:audio.metadata")) {
+                    int sepIdx = text.indexOf("\r\n\r\n");
+                    if (sepIdx != -1) {
+                        try {
+                            String jsonBody = text.substring(sepIdx + 4);
+                            JSONObject root = new JSONObject(jsonBody);
+                            JSONArray metas = root.optJSONArray("Metadata");
+                            if (metas != null) {
+                                for (int i = 0; i < metas.length(); i++) {
+                                    JSONObject item = metas.optJSONObject(i);
+                                    if (item == null || !"WordBoundary".equals(item.optString("Type"))) continue;
+                                    JSONObject dataObj = item.optJSONObject("Data");
+                                    if (dataObj == null) continue;
+                                    JSONObject textObj = dataObj.optJSONObject("text");
+                                    String wordText = (textObj != null) ? textObj.optString("Text", "") : "";
+                                    if (!wordText.isEmpty()) {
+                                        JSONObject wb = new JSONObject();
+                                        wb.put("o", dataObj.optDouble("Offset", 0.0));
+                                        wb.put("d", dataObj.optDouble("Duration", 0.0));
+                                        wb.put("t", wordText);
+                                        wordBoundaries.put(wb);
+                                    }
+                                }
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                }
                 if (text.contains("Path:turn.end")) {
                     finishWithSuccess(webSocket);
                 }
@@ -481,6 +513,7 @@ public class NativeTTS extends Plugin {
                     ret.put("success", true);
                     ret.put("index", index);
                     ret.put("duration", durationMs / 1000.0);
+                    ret.put("currentTime", service.getCurrentPositionSec());
                     call.resolve(ret);
                 }
 
@@ -501,6 +534,7 @@ public class NativeTTS extends Plugin {
                             ret.put("success", true);
                             ret.put("index", index);
                             ret.put("duration", durationMs / 1000.0);
+                            ret.put("currentTime", retryService.getCurrentPositionSec());
                             call.resolve(ret);
                         }
 
@@ -554,10 +588,14 @@ public class NativeTTS extends Plugin {
     @PluginMethod
     public void pauseNative(PluginCall call) {
         AudioPlayerService service = AudioPlayerService.getInstance();
+        double currentTime = 0.0;
         if (service != null) {
+            currentTime = service.getCurrentPositionSec();
             service.pauseNative();
         }
-        call.resolve();
+        JSObject ret = new JSObject();
+        ret.put("currentTime", currentTime);
+        call.resolve(ret);
     }
 
     @PluginMethod
@@ -568,10 +606,12 @@ public class NativeTTS extends Plugin {
             JSObject ret = new JSObject();
             ret.put("resumed", resumed);
             ret.put("index", service.getCurrentPlayingSentenceIndex());
+            ret.put("currentTime", service.getCurrentPositionSec());
             call.resolve(ret);
         } else {
             JSObject ret = new JSObject();
             ret.put("resumed", false);
+            ret.put("currentTime", 0.0);
             call.resolve(ret);
         }
     }
@@ -589,10 +629,14 @@ public class NativeTTS extends Plugin {
     public void setRateNative(PluginCall call) {
         float rate = getFloat(call, "rate", 1.0f);
         AudioPlayerService service = AudioPlayerService.getInstance();
+        double currentTime = 0.0;
         if (service != null) {
             service.setRateNative(rate);
+            currentTime = service.getCurrentPositionSec();
         }
-        call.resolve();
+        JSObject ret = new JSObject();
+        ret.put("currentTime", currentTime);
+        call.resolve(ret);
     }
 
     @PluginMethod
@@ -657,6 +701,7 @@ public class NativeTTS extends Plugin {
             ret.put("preparedSentenceIndex", service.getPreparedSentenceIndex());
             ret.put("isPreparedReady", service.isPreparedReady());
             ret.put("activePlayerFilePath", service.getActivePlayerFilePath());
+            ret.put("currentTime", service.getCurrentPositionSec());
         } else {
             ret.put("isCurrentlyPlaying", false);
             ret.put("isNativeEngineActive", false);
