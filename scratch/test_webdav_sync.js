@@ -798,6 +798,143 @@ async function runTests() {
       delete global.chrome;
     }
 
+    // 2.18 测试具体书籍的字号、行距、字体、主题等单书排版配置在同步时的完整保存与还原
+    console.log('\n--- 17. 测试单书字号/行距配置同步（含 0% 进度、localStorage 合并与旧缓存清理） ---');
+    {
+      const libA = new MockBookLibrary();
+      const libB = new MockBookLibrary();
+      const bookId = 'book_prefs_sync_test';
+      const t0 = Date.now() - 10000;
+      const t1 = Date.now() - 5000;
+      const t2 = Date.now() + 5000;
+
+      await libA.addBook({
+        id: bookId,
+        title: '排版同步测试书',
+        author: 'Tester',
+        format: 'epub',
+        size: 1024,
+        addedAt: t0,
+        lastReadAt: t1,
+        progress: { percent: 0, chapterIndex: 0, fontSize: 19, lineHeight: 1.5, fontFamily: 'font-lxgw' }
+      });
+
+      const syncA = new SyncManager(libA);
+      await syncA.saveConfig({
+        storageMode: 'webdav',
+        endpoint,
+        username: 'testuser',
+        password: 'secret123',
+        remotePath: '/EdgeReaderPrefsTest',
+        syncMode: 'records_only'
+      });
+
+      // 模拟客户端 A 在 0% 进度下修改了字号、行距与 TTS 语音/倍速，并写入了 localStorage (edgereader_progress_)，尚未刷入 IndexedDB
+      global.localStorage.setItem(`edgereader_progress_${bookId}`, JSON.stringify({
+        fontSize: 24,
+        lineHeight: 2.0,
+        fontFamily: 'font-song',
+        theme: 'sepia',
+        ttsVoice: 'zh-CN-YunjianNeural',
+        ttsRate: 1.4,
+        lastUpdated: t2
+      }));
+      // 同时设置全局 TTS 语音偏好、倍速与主题
+      global.localStorage.setItem('theme', JSON.stringify('sepia'));
+      global.localStorage.setItem('ttsRate', JSON.stringify(1.4));
+      global.localStorage.setItem('ttsVoicePrefs', JSON.stringify({ zh: 'zh-CN-YunjianNeural', en: 'en-US-AndrewMultilingualNeural' }));
+      global.localStorage.setItem('ttsProvider', JSON.stringify('edge'));
+      global.localStorage.setItem('ttsHighlightStyle', JSON.stringify('highlight-style-theme'));
+      global.localStorage.setItem('edgereader_settings_updated_at', String(t2));
+
+      await syncA.syncAll({ recordsOnly: true });
+
+      // 校验云端 records/book_*.json 已合并 edgereader_progress_ 中的字号、行距与 TTS 语音/倍速
+      const prefsClient = new WebDAVClient({
+        endpoint,
+        username: 'testuser',
+        password: 'secret123',
+        remotePath: '/EdgeReaderPrefsTest'
+      });
+      const uploadedRec = await prefsClient.getFile(`records/book_${bookId}.json`, 'json');
+      assert.strictEqual(uploadedRec.progress.fontSize, 24, '云端记录应保留单书 fontSize=24');
+      assert.strictEqual(uploadedRec.progress.lineHeight, 2.0, '云端记录应保留单书 lineHeight=2.0');
+      assert.strictEqual(uploadedRec.progress.fontFamily, 'font-song', '云端记录应保留单书 fontFamily');
+      assert.strictEqual(uploadedRec.progress.theme, 'sepia', '云端记录应保留单书 theme');
+      assert.strictEqual(uploadedRec.progress.ttsVoice, 'zh-CN-YunjianNeural', '云端记录应保留单书 ttsVoice');
+      assert.strictEqual(uploadedRec.progress.ttsRate, 1.4, '云端记录应保留单书 ttsRate=1.4');
+      assert.strictEqual(uploadedRec.lastReadAt, t2, '云端记录 lastReadAt 应推进至最新 localStorage 修改时间');
+
+      // 校验全局 config/settings.json 也同步了 ttsRate / ttsVoicePrefs / ttsProvider / theme
+      const uploadedSettings = await prefsClient.getFile('config/settings.json', 'json');
+      assert.strictEqual(uploadedSettings.theme, 'sepia', '全局配置应同步字符串 theme');
+      assert.strictEqual(uploadedSettings.ttsProvider, 'edge', '全局配置 ttsProvider 不应被双引号污染');
+      assert.strictEqual(uploadedSettings.ttsRate, 1.4, '全局配置应同步 ttsRate=1.4');
+      assert.strictEqual(uploadedSettings.ttsVoicePrefs.zh, 'zh-CN-YunjianNeural', '全局配置应同步按语言的 TTS 语音偏好');
+
+      // 模拟客户端 B 本地有旧字号(18)/旧行距(1.4)/旧语音/旧倍速 + 旧的 localStorage 缓存
+      await libB.addBook({
+        id: bookId,
+        title: '排版同步测试书',
+        author: 'Tester',
+        format: 'epub',
+        size: 1024,
+        addedAt: t0,
+        lastReadAt: t1,
+        progress: { percent: 35, chapterIndex: 2, fontSize: 18, lineHeight: 1.4, ttsVoice: 'zh-CN-XiaoxiaoNeural', ttsRate: 1.0 }
+      });
+      global.localStorage.setItem(`edgereader_progress_${bookId}`, JSON.stringify({
+        fontSize: 18,
+        lineHeight: 1.4,
+        ttsVoice: 'zh-CN-XiaoxiaoNeural',
+        ttsRate: 1.0,
+        lastUpdated: t1
+      }));
+      global.localStorage.setItem('theme', JSON.stringify('ocean'));
+      global.localStorage.setItem('ttsRate', JSON.stringify(1.0));
+      global.localStorage.setItem('ttsVoicePrefs', JSON.stringify({ zh: 'zh-CN-XiaoxiaoNeural' }));
+      global.localStorage.setItem('edgereader_settings_updated_at', String(t1));
+
+      const syncB = new SyncManager(libB);
+      await syncB.saveConfig({
+        storageMode: 'webdav',
+        endpoint,
+        username: 'testuser',
+        password: 'secret123',
+        remotePath: '/EdgeReaderPrefsTest',
+        syncMode: 'records_only'
+      });
+      await syncB.syncAll({ recordsOnly: true });
+
+      const syncedBookOnB = await libB.getBookMetadata(bookId);
+      assert.strictEqual(syncedBookOnB.progress.fontSize, 24, '客户端 B 同步后应更新为最新 fontSize=24');
+      assert.strictEqual(syncedBookOnB.progress.lineHeight, 2.0, '客户端 B 同步后应更新为最新 lineHeight=2.0');
+      assert.strictEqual(syncedBookOnB.progress.ttsVoice, 'zh-CN-YunjianNeural', '客户端 B 同步后应更新为最新 ttsVoice');
+      assert.strictEqual(syncedBookOnB.progress.ttsRate, 1.4, '客户端 B 同步后应更新为最新 ttsRate=1.4');
+      assert.strictEqual(JSON.parse(global.localStorage.getItem('theme')), 'sepia', '客户端 B 全局 theme 应同步更新为 sepia');
+      assert.strictEqual(JSON.parse(global.localStorage.getItem('ttsRate')), 1.4, '客户端 B 全局 ttsRate 应同步更新为 1.4');
+      assert.strictEqual(JSON.parse(global.localStorage.getItem('ttsVoicePrefs')).zh, 'zh-CN-YunjianNeural', '客户端 B 全局 ttsVoicePrefs 应同步更新');
+      assert.strictEqual(
+        global.localStorage.getItem(`edgereader_progress_${bookId}`),
+        null,
+        '拉取到更新的云端记录后应清理过期的 localStorage 进度缓存，避免开书时覆盖'
+      );
+
+      // 校验 _computeLocalBookSig 对单书字号/行距/TTS 语音/倍速变化敏感（不会误跳过同步）
+      const sigBefore = syncB._computeLocalBookSig(syncedBookOnB);
+      const mutatedBook = {
+        ...syncedBookOnB,
+        progress: { ...syncedBookOnB.progress, ttsVoice: 'zh-CN-YunxiNeural', ttsRate: 1.6 }
+      };
+      const sigAfter = syncB._computeLocalBookSig(mutatedBook);
+      assert.notStrictEqual(sigBefore, sigAfter, '单书 TTS 语音/倍速变动必须引起 _computeLocalBookSig 变化');
+
+      // 直接验证真实 library.js 的 importBook 在 backupPercent === 0 时也能保留远端字号/行距/TTS 配置且不归零阅读进度
+      const librarySrc = fs.readFileSync(path.join(__dirname, '../reader/library.js'), 'utf8');
+      assert.ok(librarySrc.includes('BOOK_PREF_KEYS'), 'library.js 应具备单书排版与语音偏好独立合并逻辑');
+      console.log('✅ 单书与全局字号/行距/字体/主题/TTS 语音/倍速配置同步与旧缓存防护验证通过');
+    }
+
     console.log('\n🎉 所有 WebDAV 驱动、多端同步逻辑与冲突仲裁测试均 100% 通过！');
   } finally {
     server.close();

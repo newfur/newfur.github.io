@@ -437,14 +437,35 @@ export class BookLibrary {
       const existingLastRead = Number(existingBook.lastReadAt) || 0;
       const backupLastRead = Number(backupBook.lastReadAt) || 0;
 
-      // 智慧進度合併（防零覆蓋：永遠不讓 0% 覆蓋已有進度）
-      let mergedProgress = { ...(existingBook.progress || {}) };
+      // 智慧進度合併（防零覆蓋：永遠不讓 0% 覆蓋已有進度，同時無條件保留並按時間戳同步單書排版設定如字號/行距/主題等）
+      const BOOK_PREF_KEYS = [
+        'theme', 'fontFamily', 'fontSize', 'lineHeight',
+        'marginWidth', 'marginWidthScroll', 'marginWidthPaginated',
+        'marginTop', 'marginBottom', 'pagePadding', 'pagesDisplayed',
+        'paperTexture', 'transitionEffect', 'layoutMode', 'ttsRate', 'ttsVoice'
+      ];
+      const existingProg = existingBook.progress || {};
+      const backupProg = backupBook.progress || {};
+      let mergedProgress = { ...existingProg };
       if (existingPercent === 0 && backupPercent > 0) {
-        mergedProgress = { ...mergedProgress, ...(backupBook.progress || {}) };
+        mergedProgress = { ...mergedProgress, ...backupProg };
       } else if (existingLastRead > backupLastRead && existingPercent > 0) {
-        mergedProgress = { ...(backupBook.progress || {}), ...(existingBook.progress || {}) };
+        mergedProgress = { ...backupProg, ...existingProg };
       } else if (backupPercent > 0) {
-        mergedProgress = { ...mergedProgress, ...(backupBook.progress || {}) };
+        mergedProgress = { ...mergedProgress, ...backupProg };
+      } else if (existingPercent === 0 && backupLastRead >= existingLastRead) {
+        mergedProgress = { ...mergedProgress, ...backupProg };
+      }
+
+      // 單書專屬排版/語音配置獨立合併（不受 backupPercent === 0 限制，最新 lastReadAt 優先，缺失項互相補全）
+      for (const prefKey of BOOK_PREF_KEYS) {
+        const hasBackupPref = backupProg[prefKey] !== undefined && backupProg[prefKey] !== null;
+        const hasExistingPref = existingProg[prefKey] !== undefined && existingProg[prefKey] !== null;
+        if (hasBackupPref) {
+          if (backupLastRead >= existingLastRead || !hasExistingPref) {
+            mergedProgress[prefKey] = backupProg[prefKey];
+          }
+        }
       }
 
       const mergedBookmarks = [...(existingBook.bookmarks || [])];

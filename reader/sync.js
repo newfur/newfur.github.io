@@ -556,6 +556,37 @@ export class SyncManager {
     this._progressDebounceTimers.set(bookId, timer);
   }
 
+  _computeBookPrefsSig(book) {
+    const p = (book && book.progress) || {};
+    return [
+      p.theme ?? '',
+      p.fontFamily ?? '',
+      p.fontSize ?? '',
+      p.lineHeight ?? '',
+      p.marginWidthScroll ?? '',
+      p.marginWidthPaginated ?? '',
+      p.layoutMode ?? '',
+      p.pagesDisplayed ?? '',
+      p.paperTexture ?? '',
+      p.ttsRate ?? '',
+      p.ttsVoice ?? ''
+    ].join('~');
+  }
+
+  _clearStaleLocalProgressCache(bookId, remoteUpdatedAt) {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      const key = `edgereader_progress_${bookId}`;
+      const raw = localStorage.getItem(key);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      const localTs = Number(parsed?.lastUpdated || parsed?.updatedAt) || 0;
+      if (localTs <= (Number(remoteUpdatedAt) || 0)) {
+        localStorage.removeItem(key);
+      }
+    } catch (_) {}
+  }
+
   _computeLocalBookSig(book) {
     if (!book) return '';
     const p = book.progress || {};
@@ -566,6 +597,7 @@ export class SyncManager {
       Number(p.elementIndex) || 0,
       Number(p.currentPageIndex) || 0,
       Number(p.activeSentenceIndex) || 0,
+      this._computeBookPrefsSig(book),
       book.folder || '',
       Array.isArray(book.notes) ? book.notes.length : 0,
       Array.isArray(book.bookmarks) ? book.bookmarks.length : 0,
@@ -585,23 +617,34 @@ export class SyncManager {
     }
     if (!book) return;
 
-    // 仅当 IndexedDB 无进度或 localStorage 进度更靠前时才叠加，防止过期 localStorage 覆盖已同步的新进度
+    // 讀取最新的 localStorage 即時緩存（修正鍵名 edgereader_progress_ 與時間戳欄位 lastUpdated，並保留 0% 進度下的單書字號/行距設定）
     let progress = book.progress ? { ...book.progress } : null;
+    let effectiveLastReadAt = Number(book.lastReadAt) || 0;
     try {
-      const rawProg = safeStorageGet('progress_' + book.id);
+      const rawProg = safeStorageGet('edgereader_progress_' + book.id) || safeStorageGet('progress_' + book.id);
       if (rawProg) {
         const lsProg = JSON.parse(rawProg);
-        const dbPct = Number(progress?.percent) || 0;
-        const lsPct = Number(lsProg?.percent) || 0;
-        const lsTs = Number(lsProg?.updatedAt) || 0;
-        const dbLastRead = Number(book.lastReadAt) || 0;
-        if (!progress || (lsPct > 0 && (dbPct === 0 || lsTs >= dbLastRead))) {
-          progress = { ...(progress || {}), ...lsProg };
+        if (lsProg && typeof lsProg === 'object') {
+          const dbPct = Number(progress?.percent) || 0;
+          const lsPct = Number(lsProg.percent) || 0;
+          const lsTs = Number(lsProg.lastUpdated || lsProg.updatedAt) || 0;
+          if (!progress || lsTs > effectiveLastReadAt || (lsPct > 0 && dbPct === 0)) {
+            const merged = { ...(progress || {}), ...lsProg };
+            // 保護非零進度不被 0% 覆蓋（例如僅在 0% 或未含 percent 時調整字號/行距）
+            if (dbPct > 0 && !(lsPct > 0)) {
+              merged.percent = dbPct;
+              if (progress?.chapterIndex !== undefined) merged.chapterIndex = progress.chapterIndex;
+              if (progress?.elementIndex !== undefined) merged.elementIndex = progress.elementIndex;
+              if (progress?.currentPageIndex !== undefined) merged.currentPageIndex = progress.currentPageIndex;
+            }
+            progress = merged;
+            if (lsTs > effectiveLastReadAt) effectiveLastReadAt = lsTs;
+          }
         }
       }
     } catch (e) {}
 
-    const lastReadAt = Number(book.lastReadAt) || 0;
+    const lastReadAt = effectiveLastReadAt;
     const payload = {
       id: book.id,
       title: book.title || '',
@@ -625,6 +668,26 @@ export class SyncManager {
     await this._putRemoteJson(`records/book_${book.id}.json`, payload);
   }
 
+  _readStoredSetting(key, fallback = undefined) {
+    const raw = safeStorageGet(key);
+    if (raw === null || raw === undefined || raw === '') return fallback;
+    try {
+      return JSON.parse(raw);
+    } catch (_) {
+      return raw;
+    }
+  }
+
+  _writeStoredSetting(key, value) {
+    if (value === undefined || value === null) return;
+    safeStorageSet(key, JSON.stringify(value));
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local && typeof chrome.storage.local.set === 'function') {
+      try {
+        chrome.storage.local.set({ [key]: value });
+      } catch (_) {}
+    }
+  }
+
   async syncSettings(options = {}) {
     if (!this.client) return;
     if (!options.skipVaultCheck) {
@@ -636,21 +699,32 @@ export class SyncManager {
       localUpdatedAt = parseInt(safeStorageGet('edgereader_settings_updated_at') || '0', 10) || 0;
     } catch (_) {}
 
+    const rawRate = this._readStoredSetting('ttsRate', undefined);
+    const parsedRate = Number(rawRate);
+    const rawFontSize = this._readStoredSetting('fontSize', undefined);
+    const parsedFontSize = Number(rawFontSize);
+    const rawLineHeight = this._readStoredSetting('lineHeight', undefined);
+    const parsedLineHeight = Number(rawLineHeight);
+
     const localSettings = {
       version: '1.0',
       updatedAt: localUpdatedAt || Date.now(),
-      theme: null,
+      theme: this._readStoredSetting('theme', null),
+      fontFamily: this._readStoredSetting('fontFamily', null),
+      fontSize: Number.isFinite(parsedFontSize) && parsedFontSize > 0 ? parsedFontSize : null,
+      lineHeight: Number.isFinite(parsedLineHeight) && parsedLineHeight > 0 ? parsedLineHeight : null,
       customFolders: null,
       deletedFolders: [],
       aiPromptsTemplates: null,
       coverWidth: safeStorageGet('coverWidth') || '180',
-      ttsProvider: safeStorageGet('ttsProvider') || 'edge'
+      ttsProvider: this._readStoredSetting('ttsProvider', 'edge') || 'edge',
+      ttsRate: (Number.isFinite(parsedRate) && parsedRate >= 0.5 && parsedRate <= 3.0) ? parsedRate : null,
+      ttsVoicePrefs: this._readStoredSetting('ttsVoicePrefs', null),
+      ttsLastVoice: this._readStoredSetting('ttsLastVoice', null),
+      ttsDefaultVoice: this._readStoredSetting('ttsDefaultVoice', null),
+      ttsHighlightStyle: this._readStoredSetting('ttsHighlightStyle', null),
+      ttsOnlyEdge: this._readStoredSetting('ttsOnlyEdge', null)
     };
-
-    try {
-      const rawTheme = safeStorageGet('theme');
-      if (rawTheme) localSettings.theme = JSON.parse(rawTheme);
-    } catch (e) {}
 
     try {
       const rawFolders = safeStorageGet('edgereader_custom_folders') || safeStorageGet('custom_folders');
@@ -681,8 +755,17 @@ export class SyncManager {
       localSettings.deletedFolders = mergedDeletedFolders;
 
       if (remoteUpdatedAt > localUpdatedAt) {
-        if (remoteSettings.theme && typeof remoteSettings.theme === 'object') {
-          safeStorageSet('theme', JSON.stringify(remoteSettings.theme));
+        if (remoteSettings.theme !== null && remoteSettings.theme !== undefined) {
+          this._writeStoredSetting('theme', remoteSettings.theme);
+        }
+        if (typeof remoteSettings.fontFamily === 'string' && remoteSettings.fontFamily) {
+          this._writeStoredSetting('fontFamily', remoteSettings.fontFamily);
+        }
+        if (Number.isFinite(Number(remoteSettings.fontSize)) && Number(remoteSettings.fontSize) > 0) {
+          this._writeStoredSetting('fontSize', Number(remoteSettings.fontSize));
+        }
+        if (Number.isFinite(Number(remoteSettings.lineHeight)) && Number(remoteSettings.lineHeight) > 0) {
+          this._writeStoredSetting('lineHeight', Number(remoteSettings.lineHeight));
         }
         let cleanRemoteFolders = remoteSettings.customFolders;
         if (Array.isArray(remoteSettings.customFolders)) {
@@ -699,10 +782,28 @@ export class SyncManager {
           });
         }
         if (remoteSettings.coverWidth) {
-          safeStorageSet('coverWidth', remoteSettings.coverWidth);
+          safeStorageSet('coverWidth', String(remoteSettings.coverWidth));
         }
         if (remoteSettings.ttsProvider) {
-          safeStorageSet('ttsProvider', remoteSettings.ttsProvider);
+          this._writeStoredSetting('ttsProvider', remoteSettings.ttsProvider);
+        }
+        if (Number.isFinite(Number(remoteSettings.ttsRate)) && Number(remoteSettings.ttsRate) >= 0.5 && Number(remoteSettings.ttsRate) <= 3.0) {
+          this._writeStoredSetting('ttsRate', Number(remoteSettings.ttsRate));
+        }
+        if (remoteSettings.ttsVoicePrefs && typeof remoteSettings.ttsVoicePrefs === 'object') {
+          this._writeStoredSetting('ttsVoicePrefs', remoteSettings.ttsVoicePrefs);
+        }
+        if (typeof remoteSettings.ttsLastVoice === 'string' && remoteSettings.ttsLastVoice) {
+          this._writeStoredSetting('ttsLastVoice', remoteSettings.ttsLastVoice);
+        }
+        if (typeof remoteSettings.ttsDefaultVoice === 'string') {
+          this._writeStoredSetting('ttsDefaultVoice', remoteSettings.ttsDefaultVoice);
+        }
+        if (typeof remoteSettings.ttsHighlightStyle === 'string' && remoteSettings.ttsHighlightStyle) {
+          this._writeStoredSetting('ttsHighlightStyle', remoteSettings.ttsHighlightStyle);
+        }
+        if (typeof remoteSettings.ttsOnlyEdge === 'boolean') {
+          this._writeStoredSetting('ttsOnlyEdge', remoteSettings.ttsOnlyEdge);
         }
         if (remoteSettings.aiPromptsTemplates) {
           safeStorageSet('aiPromptsTemplates', JSON.stringify(remoteSettings.aiPromptsTemplates));
@@ -1234,6 +1335,7 @@ export class SyncManager {
           }
 
           await this.library.importBook(mergedMeta);
+          this._clearStaleLocalProgressCache(remoteId, Math.max(Number(mergedMeta.recordUpdatedAt) || 0, Number(mergedMeta.lastReadAt) || 0));
           hasLocalChanges = true;
           stats.updatedRecords++;
 
@@ -1377,13 +1479,18 @@ export class SyncManager {
               const localBookmarksCount = Array.isArray(localBook.bookmarks) ? localBook.bookmarks.length : 0;
               const remoteBookmarksCount = Array.isArray(remoteRecord.bookmarks) ? remoteRecord.bookmarks.length : 0;
               const notesOrBookmarksDiffer = localNotesCount !== remoteNotesCount || localBookmarksCount !== remoteBookmarksCount;
+              const localPrefsSig = this._computeBookPrefsSig(localBook);
+              const remotePrefsSig = this._computeBookPrefsSig(remoteRecord);
+              const prefsDiffer = localPrefsSig !== remotePrefsSig;
+              const remoteHasPrefsLocalLacks = Boolean(prefsDiffer && !isLocalNewer && remotePrefsSig.replace(/~/g, '').length > 0 && localPrefsSig.replace(/~/g, '').length === 0);
 
-              if (isRemoteNewer || (remoteRecord.folder && !localBook.folder && !isLocalNewer) || remoteNotesCount > localNotesCount || remoteBookmarksCount > localBookmarksCount) {
+              if (isRemoteNewer || remoteHasPrefsLocalLacks || (remoteRecord.folder && !localBook.folder && !isLocalNewer) || remoteNotesCount > localNotesCount || remoteBookmarksCount > localBookmarksCount) {
                 await this.library.importBook({
                   ...localBook,
                   ...remoteRecord,
                   id
                 });
+                this._clearStaleLocalProgressCache(id, Math.max(remoteRecordUpdated, remoteLastRead));
                 hasLocalChanges = true;
                 bookMutated = true;
                 stats.updatedRecords++;
@@ -1396,7 +1503,7 @@ export class SyncManager {
                     nextRemoteSig = '';
                   }
                 }
-              } else if (needReencryptLegacy || isLocalNewer || (localBook.folder && !remoteRecord.folder) || (remoteRecord.folder || null) !== (localBook.folder || null) || notesOrBookmarksDiffer) {
+              } else if (needReencryptLegacy || isLocalNewer || prefsDiffer || (localBook.folder && !remoteRecord.folder) || (remoteRecord.folder || null) !== (localBook.folder || null) || notesOrBookmarksDiffer) {
                 await this.syncSingleBookRecord(id, localBook, { skipVaultCheck: true });
                 uploadedRecordIds.push(id);
                 nextRemoteSig = '';

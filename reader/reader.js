@@ -151,6 +151,26 @@ let ttsClickTimeout = null;
 let currentPagesDisplayed = 'auto';
 let currentTTSLanguage = 'auto';
 let ttsDefaultVoice = '';
+let ttsVoicePrefs = {};
+let ttsLastVoice = '';
+
+function markGlobalSettingsUpdated() {
+  try {
+    localStorage.setItem('edgereader_settings_updated_at', String(Date.now()));
+  } catch (_) {}
+}
+
+function normalizeTTSLangPrefix(value) {
+  const code = (value || '').toLowerCase().replace('_', '-');
+  if (code.startsWith('zh') || code.startsWith('cmn') || code.startsWith('yue') || code.startsWith('wuu')) return 'zh';
+  if (code.startsWith('en') || code.startsWith('eng')) return 'en';
+  if (code.startsWith('ja') || code.startsWith('jpn')) return 'ja';
+  if (code.startsWith('ko') || code.startsWith('kor')) return 'ko';
+  if (code.startsWith('fr') || code.startsWith('fra')) return 'fr';
+  if (code.startsWith('de') || code.startsWith('deu') || code.startsWith('ger')) return 'de';
+  if (code.startsWith('es') || code.startsWith('spa')) return 'es';
+  return code.split('-')[0] || 'en';
+}
 let currentPaperTexture = 'texture-classic';
 let activeCoverUrls = [];
 const bookCoverCache = new Map(); // bookId -> string (DataURL) or Blob
@@ -1125,6 +1145,7 @@ function initUIEventBindings() {
       updateTTSConfigFieldsVisibility(provider);
       tts.configure({ provider });
       chrome.storage.local.set({ ttsProvider: provider }, () => {
+        markGlobalSettingsUpdated();
         initTTSPanelVoices();
       });
     });
@@ -1399,6 +1420,7 @@ function initUIEventBindings() {
         ttsLanguage: ttsLanguage,
         ttsDefaultVoice: ttsVoice
       }, () => {
+        markGlobalSettingsUpdated();
         updateAIButtonsVisibility();
         initTTSPanelVoices();
         // 顯示已保存的反饋狀態
@@ -1686,7 +1708,7 @@ function initUIEventBindings() {
       let savedIndex = 0;
       let isAbsolute = false;
       if (currentBook) {
-        const localProg = getProgressFromLocalStorage(currentBook.id);
+        const localProg = getNewerLocalProgress(currentBook);
         if (localProg) {
           currentBook.progress = { ...currentBook.progress, ...localProg };
         }
@@ -1736,9 +1758,11 @@ function initUIEventBindings() {
 
   document.getElementById('tts-speed-slider').addEventListener('input', (e) => {
     const val = parseFloat(e.target.value);
+    if (!Number.isFinite(val)) return;
     document.getElementById('tts-speed-val').textContent = `${val.toFixed(1)}x`;
     tts.setRate(val);
     chrome.storage.local.set({ ttsRate: val });
+    markGlobalSettingsUpdated();
     if (currentBook) {
       saveProgressDebounced({ ttsRate: val });
     }
@@ -1749,6 +1773,20 @@ function initUIEventBindings() {
   document.getElementById('tts-voice-select').addEventListener('change', (e) => {
     const voiceName = e.target.value;
     tts.setVoice(voiceName);
+    if (voiceName) {
+      const selectedVoiceObj = tts.voices.find(v => v.name === voiceName);
+      const voiceLang = (selectedVoiceObj && selectedVoiceObj.lang && selectedVoiceObj.lang !== 'multilingual')
+        ? selectedVoiceObj.lang
+        : (currentBookDetectedLanguage || 'zh');
+      const langPrefix = normalizeTTSLangPrefix(voiceLang);
+      ttsVoicePrefs = { ...(ttsVoicePrefs || {}), [langPrefix]: voiceName };
+      if (currentBookDetectedLanguage) {
+        ttsVoicePrefs[normalizeTTSLangPrefix(currentBookDetectedLanguage)] = voiceName;
+      }
+      ttsLastVoice = voiceName;
+      chrome.storage.local.set({ ttsVoicePrefs, ttsLastVoice });
+      markGlobalSettingsUpdated();
+    }
     if (currentBook) {
       saveProgressDebounced({ ttsVoice: voiceName });
     }
@@ -1764,6 +1802,7 @@ function initUIEventBindings() {
         filterEdgeBtn.classList.remove('active');
       }
       chrome.storage.local.set({ ttsOnlyEdge: ttsOnlyEdge });
+      markGlobalSettingsUpdated();
       
       const savedSelectedValue = document.getElementById('tts-voice-select').value;
       initTTSPanelVoices(currentBook ? (currentBook.file?.name || currentBook.title || '') : '');
@@ -2504,6 +2543,7 @@ function initUIEventBindings() {
       resetSyncProgressUI();
       showGlobalSyncToast();
       try {
+        try { await flushDebouncedIndexedDBProgress(); } catch (_) {}
         await syncManager.syncAll();
         await renderBookshelf();
       } catch (err) {
@@ -2546,6 +2586,7 @@ function initUIEventBindings() {
         if (webdavTestResult) webdavTestResult.style.display = 'none';
         try {
           webdavSyncNowBtn.disabled = true;
+          try { await flushDebouncedIndexedDBProgress(); } catch (_) {}
           const res = await syncManager.syncAll();
           await renderBookshelf();
           if (webdavTestResult) {
@@ -4997,8 +5038,8 @@ async function openBook(id) {
     });
   }
 
-  // 檢查 localStorage 中是否有更新的即時進度（免疫閃退或未完成 IndexedDB 事務的情況）
-  const localProg = getProgressFromLocalStorage(book.id);
+  // 檢查 localStorage 中是否有更新的即時進度（僅當 localStorage 時間戳新於 IndexedDB 時才覆蓋，避免舊緩存蓋掉剛同步回來的雲端排版/進度）
+  const localProg = getNewerLocalProgress(book);
   if (localProg) {
     book.progress = { ...book.progress, ...localProg };
   }
@@ -5190,6 +5231,9 @@ async function closeCurrentBook(triggerBack = true) {
 
   // 清理所有殘留定時器、解析器資源與佈局緩存，徹底消除關書後內存與定時器洩漏
   if (saveTimeout) { clearTimeout(saveTimeout); saveTimeout = null; }
+  pendingDebouncedBookId = null;
+  pendingDebouncedUpdateObj = null;
+  pendingDebouncedUpdateFn = null;
   if (window.ttsAutoScrollTimeout) { clearTimeout(window.ttsAutoScrollTimeout); window.ttsAutoScrollTimeout = null; }
   if (pendingGoToLastPageTimeout) { clearTimeout(pendingGoToLastPageTimeout); pendingGoToLastPageTimeout = null; }
   if (activeSearchPollInterval) { clearInterval(activeSearchPollInterval); activeSearchPollInterval = null; }
@@ -7101,6 +7145,19 @@ function getProgressFromLocalStorage(bookId) {
   return null;
 }
 
+// 僅當 localStorage 中的即時進度比 IndexedDB 更新（例如閃退或防抖尚未落盤），或 IndexedDB 尚無進度時才返回
+function getNewerLocalProgress(book) {
+  if (!book || !book.id) return null;
+  const localProg = getProgressFromLocalStorage(book.id);
+  if (!localProg || typeof localProg !== 'object') return null;
+  const localTs = Number(localProg.lastUpdated || localProg.updatedAt) || 0;
+  const dbTs = Number(book.lastReadAt) || 0;
+  if (!book.progress || (localTs > 0 && localTs > dbTs)) {
+    return localProg;
+  }
+  return null;
+}
+
 let debouncedIndexedDBTimeout = null;
 let pendingIndexedDBUpdates = new Map();
 
@@ -7117,6 +7174,8 @@ function scheduleDebouncedIndexedDBProgress(bookId, progressUpdate) {
 }
 
 async function flushDebouncedIndexedDBProgress() {
+  // 先將 1 秒防抖佇列中尚未提交的字號/行距/進度變更合併進待寫佇列，絕不丟失
+  commitPendingDebouncedProgress();
   if (debouncedIndexedDBTimeout) {
     clearTimeout(debouncedIndexedDBTimeout);
     debouncedIndexedDBTimeout = null;
@@ -7138,22 +7197,66 @@ async function flushDebouncedIndexedDBProgress() {
 }
 
 let saveTimeout = null;
+let pendingDebouncedBookId = null;
+let pendingDebouncedUpdateObj = null;
+let pendingDebouncedUpdateFn = null;
+
+function commitPendingDebouncedProgress() {
+  if (saveTimeout) {
+    clearTimeout(saveTimeout);
+    saveTimeout = null;
+  }
+  const bookId = pendingDebouncedBookId;
+  const pendingObj = pendingDebouncedUpdateObj;
+  const pendingFn = pendingDebouncedUpdateFn;
+  pendingDebouncedBookId = null;
+  pendingDebouncedUpdateObj = null;
+  pendingDebouncedUpdateFn = null;
+
+  if (!bookId) return;
+  try {
+    let fnUpdate = null;
+    if (typeof pendingFn === 'function' && currentBook && currentBook.id === bookId) {
+      fnUpdate = pendingFn();
+    }
+    const merged = {
+      ...(pendingObj || {}),
+      ...(fnUpdate && typeof fnUpdate === 'object' ? fnUpdate : {})
+    };
+    if (Object.keys(merged).length === 0) return;
+    saveProgressToLocalStorage(bookId, merged);
+    scheduleDebouncedIndexedDBProgress(bookId, merged);
+    if (currentBook && currentBook.id === bookId) {
+      currentBook.progress = { ...currentBook.progress, ...merged };
+    }
+  } catch (e) {
+    console.warn('[Progress] Commit debounced save failed:', e);
+  }
+}
+
 function saveProgressDebounced(updateOrFn) {
-  if (saveTimeout) clearTimeout(saveTimeout);
   const capturedBookId = currentBook ? currentBook.id : null;
   if (!capturedBookId) return;
-  saveTimeout = setTimeout(async () => {
-    try {
-      if (currentBook && currentBook.id === capturedBookId) {
-        const update = typeof updateOrFn === 'function' ? updateOrFn() : updateOrFn;
-        if (!update) return;
-        saveProgressToLocalStorage(capturedBookId, update);
-        scheduleDebouncedIndexedDBProgress(capturedBookId, update);
-        currentBook.progress = { ...currentBook.progress, ...update };
-      }
-    } catch (e) {
-      console.warn('[Progress] Debounced save failed:', e);
+
+  // 若切換了書籍，先把前一本書待合併的設定/進度立即提交，防止跨書丟失
+  if (pendingDebouncedBookId && pendingDebouncedBookId !== capturedBookId) {
+    commitPendingDebouncedProgress();
+  }
+  pendingDebouncedBookId = capturedBookId;
+
+  if (typeof updateOrFn === 'function') {
+    pendingDebouncedUpdateFn = updateOrFn;
+  } else if (updateOrFn && typeof updateOrFn === 'object') {
+    // 累積合併所有鍵（例如 fontSize + lineHeight + 翻頁/滾動位置），防止後續呼叫覆蓋前一次修改！
+    pendingDebouncedUpdateObj = { ...(pendingDebouncedUpdateObj || {}), ...updateOrFn };
+    if (currentBook && currentBook.id === capturedBookId) {
+      currentBook.progress = { ...currentBook.progress, ...updateOrFn };
     }
+  }
+
+  if (saveTimeout) clearTimeout(saveTimeout);
+  saveTimeout = setTimeout(() => {
+    commitPendingDebouncedProgress();
   }, 1000);
 }
 
@@ -7196,8 +7299,8 @@ function saveTTSProgressImmediately() {
 // 頁面關閉時的強制立即保存
 async function forceSaveCurrentProgress() {
   if (currentBook && !isSavingProgress) {
-    // 取消待執行的防抖保存，防止之後觸發時用舊數據覆蓋本次強制保存
-    if (saveTimeout) { clearTimeout(saveTimeout); saveTimeout = null; }
+    // 先把防抖佇列中已累積的字號/行距/主題等變更合併提交，切勿直接丟棄！
+    commitPendingDebouncedProgress();
     
     isSavingProgress = true;
     const update = {};
@@ -7583,13 +7686,19 @@ function updateAIConfigFieldsVisibility(provider) {
 
 async function initTTSSettings() {
   return new Promise((resolve) => {
-    chrome.storage.local.get(['ttsProvider', 'ttsApiKey', 'ttsEndpoint', 'ttsModel', 'ttsLanguage', 'ttsDefaultVoice'], async (res) => {
+    chrome.storage.local.get(['ttsProvider', 'ttsApiKey', 'ttsEndpoint', 'ttsModel', 'ttsLanguage', 'ttsDefaultVoice', 'ttsVoicePrefs', 'ttsLastVoice'], async (res) => {
       const provider = res.ttsProvider || 'edge';
       const apiKey = res.ttsApiKey || '';
       const endpoint = res.ttsEndpoint || '';
       const model = res.ttsModel || 'tts-1';
       currentTTSLanguage = res.ttsLanguage || 'auto';
       ttsDefaultVoice = res.ttsDefaultVoice || '';
+      if (res.ttsVoicePrefs && typeof res.ttsVoicePrefs === 'object') {
+        ttsVoicePrefs = { ...res.ttsVoicePrefs };
+      }
+      if (typeof res.ttsLastVoice === 'string') {
+        ttsLastVoice = res.ttsLastVoice;
+      }
 
       // 配置 TTS 引擎
       tts.configure({ provider, apiKey, endpoint, model });
@@ -7662,7 +7771,13 @@ function updateAIButtonsVisibility() {
 
 function initThemeAndStyles() {
   // 從 Storage 讀取設定，否則採用預設值
-  chrome.storage.local.get(['theme', 'fontSize', 'fontFamily', 'lineHeight', 'marginWidth', 'marginWidthScroll', 'marginWidthPaginated', 'marginTop', 'marginBottom', 'layoutMode', 'pagesDisplayed', 'ttsHighlightStyle', 'ttsRate', 'paperTexture', 'pagePadding', 'transitionEffect', 'ttsOnlyEdge', 'ttsSyncOffset'], (res) => {
+  chrome.storage.local.get(['theme', 'fontSize', 'fontFamily', 'lineHeight', 'marginWidth', 'marginWidthScroll', 'marginWidthPaginated', 'marginTop', 'marginBottom', 'layoutMode', 'pagesDisplayed', 'ttsHighlightStyle', 'ttsRate', 'ttsVoicePrefs', 'ttsLastVoice', 'paperTexture', 'pagePadding', 'transitionEffect', 'ttsOnlyEdge', 'ttsSyncOffset'], (res) => {
+    if (res.ttsVoicePrefs && typeof res.ttsVoicePrefs === 'object') {
+      ttsVoicePrefs = { ...res.ttsVoicePrefs };
+    }
+    if (typeof res.ttsLastVoice === 'string') {
+      ttsLastVoice = res.ttsLastVoice;
+    }
     // 優先使用當前書籍個別的設定，其次使用全局設定，最後使用系統預設
     const getPref = (key, defaultVal) => {
       if (currentBook && currentBook.progress && currentBook.progress[key] !== undefined) {
@@ -7703,8 +7818,9 @@ function initThemeAndStyles() {
     ttsOnlyEdge = res.ttsOnlyEdge === true;
     updateEdgeFilterButtonVisibility();
     
-    // 朗讀速度
-    let savedRate = getPref('ttsRate', 1.0);
+    // 朗讀速度（兼容字串或數字格式，避免 .toFixed 報錯中斷後續初始化）
+    const parsedRate = Number(getPref('ttsRate', 1.0));
+    const savedRate = (Number.isFinite(parsedRate) && parsedRate >= 0.5 && parsedRate <= 3.0) ? parsedRate : 1.0;
     tts.setRate(savedRate);
     document.getElementById('tts-speed-slider').value = savedRate;
     document.getElementById('tts-speed-val').textContent = `${savedRate.toFixed(1)}x`;
@@ -7793,6 +7909,7 @@ function setTheme(theme, writeToStorage = true) {
   if (writeToStorage) {
     chrome.storage.local.set({ theme });
     try { localStorage.setItem('theme', JSON.stringify(theme)); } catch (e) {}
+    markGlobalSettingsUpdated();
     if (currentBook) {
       saveProgressDebounced({ theme });
     }
@@ -7815,6 +7932,7 @@ function setFontFamily(fontFamily, writeToStorage = true) {
 
   if (writeToStorage) {
     chrome.storage.local.set({ fontFamily });
+    markGlobalSettingsUpdated();
     if (currentBook) {
       saveProgressDebounced({ fontFamily });
     }
@@ -7822,13 +7940,15 @@ function setFontFamily(fontFamily, writeToStorage = true) {
 }
 
 function setFontSize(size, writeToStorage = true) {
+  const numSize = Number(size) || 19;
   const topIdx = getTopVisibleElementIndex();
-  document.getElementById('book-content').style.fontSize = `${size}px`;
-  document.getElementById('font-size-val').textContent = `${size}px`;
+  document.getElementById('book-content').style.fontSize = `${numSize}px`;
+  document.getElementById('font-size-val').textContent = `${numSize}px`;
   if (writeToStorage) {
-    chrome.storage.local.set({ fontSize: size });
+    chrome.storage.local.set({ fontSize: numSize });
+    markGlobalSettingsUpdated();
     if (currentBook) {
-      saveProgressDebounced({ fontSize: size });
+      saveProgressDebounced({ fontSize: numSize });
     }
   }
   applyLayoutDimensions();
@@ -7839,15 +7959,17 @@ function setFontSize(size, writeToStorage = true) {
 
 // 變更行距樣式並重算佈局
 function setLineHeight(val, writeToStorage = true) {
+  const numVal = Number(val) || 1.5;
   const topIdx = getTopVisibleElementIndex();
   const bookContent = document.getElementById('book-content');
-  bookContent.style.lineHeight = val;
-  bookContent.style.setProperty('--book-line-height', val);
-  document.getElementById('line-height-val').textContent = val;
+  bookContent.style.lineHeight = numVal;
+  bookContent.style.setProperty('--book-line-height', numVal);
+  document.getElementById('line-height-val').textContent = numVal;
   if (writeToStorage) {
-    chrome.storage.local.set({ lineHeight: val });
+    chrome.storage.local.set({ lineHeight: numVal });
+    markGlobalSettingsUpdated();
     if (currentBook) {
-      saveProgressDebounced({ lineHeight: val });
+      saveProgressDebounced({ lineHeight: numVal });
     }
   }
   applyLayoutDimensions();
@@ -7857,27 +7979,29 @@ function setLineHeight(val, writeToStorage = true) {
 }
 
 function setMargins(val, writeToStorage = true) {
+  const parsedVal = Number(val);
+  const numVal = Number.isFinite(parsedVal) ? parsedVal : 5;
   const topIdx = getTopVisibleElementIndex();
   const container = document.getElementById('reader-container');
-  container.style.paddingLeft = `${val}%`;
-  container.style.paddingRight = `${val}%`;
-  document.getElementById('margin-width-val').textContent = `${val}%`;
+  container.style.paddingLeft = `${numVal}%`;
+  container.style.paddingRight = `${numVal}%`;
+  document.getElementById('margin-width-val').textContent = `${numVal}%`;
   
   const isPaginated = document.body.classList.contains('layout-paginated');
   if (isPaginated) {
-    marginWidthPaginated = val;
+    marginWidthPaginated = numVal;
   } else {
-    marginWidthScroll = val;
+    marginWidthScroll = numVal;
   }
   
   if (writeToStorage) {
     const key = isPaginated ? 'marginWidthPaginated' : 'marginWidthScroll';
     const dataToSave = {};
-    dataToSave[key] = val;
+    dataToSave[key] = numVal;
     chrome.storage.local.set(dataToSave);
     if (currentBook) {
       if (!currentBook.progress) currentBook.progress = {};
-      currentBook.progress[key] = val;
+      currentBook.progress[key] = numVal;
       saveProgressDebounced(dataToSave);
     }
   }
@@ -8089,6 +8213,7 @@ function updatePageTextureTranslate() {
 
 function setTtsHighlightStyle(style) {
   chrome.storage.local.set({ ttsHighlightStyle: style });
+  markGlobalSettingsUpdated();
   if (typeof tts.updateHighlightStyle === 'function') {
     tts.updateHighlightStyle(style);
   } else {
@@ -9333,8 +9458,28 @@ function initTTSPanelVoices(filename, isBookOpening = false) {
     tts.setVoice(ttsDefaultVoice);
   }
 
-  // 優先使用保存的語音，其次保留當前已選中的語音，最後是推薦列表第一項
+  // 優先使用保存的單書語音，其次使用該語言的全局偏好語音，再其次保留當前選中，最後為推薦列表第一項
   const savedVoice = currentBook?.progress?.ttsVoice;
+  const langPrefix = normalizeTTSLangPrefix(lang || 'en');
+  const preferredLangVoice = ttsVoicePrefs && ttsVoicePrefs[langPrefix] ? ttsVoicePrefs[langPrefix] : '';
+
+  // 若已保存的單書語音（或語言偏好語音）存在於 tts.voices 中，但因語言檢測偏差或僅顯示 Edge 過濾未出現在推薦清單裡，主動補入選單避免被重置！
+  const ensureVoiceOptionPresent = (voiceName) => {
+    if (!voiceName) return;
+    if (Array.from(select.options).some(opt => opt.value === voiceName)) return;
+    const foundVoice = (tts.voices || []).find(v => v.name === voiceName);
+    if (foundVoice) {
+      select.appendChild(createOption(foundVoice));
+    } else if (tts.ttsProvider === 'openai' || tts.ttsProvider === 'local') {
+      const opt = document.createElement('option');
+      opt.value = voiceName;
+      opt.textContent = `${voiceName} (${getMsg('tts_lang_multilingual') || 'Multilingual'})`;
+      select.appendChild(opt);
+    }
+  };
+  ensureVoiceOptionPresent(savedVoice);
+  ensureVoiceOptionPresent(preferredLangVoice);
+
   const allOptions = select.querySelectorAll('option');
   const availableVoiceValues = Array.from(allOptions).map(opt => opt.value);
   
@@ -9342,6 +9487,9 @@ function initTTSPanelVoices(filename, isBookOpening = false) {
     if (savedVoice && availableVoiceValues.includes(savedVoice)) {
       select.value = savedVoice;
       tts.setVoice(savedVoice);
+    } else if (preferredLangVoice && availableVoiceValues.includes(preferredLangVoice)) {
+      select.value = preferredLangVoice;
+      tts.setVoice(preferredLangVoice);
     } else if (ttsDefaultVoice && availableVoiceValues.includes(ttsDefaultVoice) && (tts.ttsProvider === 'openai' || tts.ttsProvider === 'local')) {
       select.value = ttsDefaultVoice;
       tts.setVoice(ttsDefaultVoice);
@@ -12720,7 +12868,7 @@ async function handleExportBackup(backupMode = 'full') {
             backupProgressText.textContent = `${getMsg('backing_up')} (${i + 1}/${books.length})`;
           }
 
-          const localProg = getProgressFromLocalStorage(book.id);
+          const localProg = getNewerLocalProgress(book);
           const effectiveProgress = localProg ? { ...(book.progress || {}), ...localProg } : (book.progress || null);
 
           const validStats = (book.stats && typeof book.stats === 'object') ? {
@@ -12901,7 +13049,7 @@ async function handleExportBackup(backupMode = 'full') {
         backupProgressText.textContent = `${getMsg('backing_up')} (${i + 1}/${books.length})`;
       }
 
-      const localProg = getProgressFromLocalStorage(book.id);
+      const localProg = getNewerLocalProgress(book);
       const effectiveProgress = localProg ? { ...(book.progress || {}), ...localProg } : (book.progress || null);
 
       const validStats = (book.stats && typeof book.stats === 'object') ? {
